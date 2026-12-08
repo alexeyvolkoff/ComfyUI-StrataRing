@@ -4,4 +4,6 @@ __pycache__/
 .venv/
 *.png
 *.jpg
+!assets/*.png
+!assets/*.jpg
 *.safetensors

@@ -2,7 +2,10 @@
 
 **Run full-precision 26 GB BF16 DiT models (Krea 2, Z-Image, Flux, Wan, Qwen-Image) on 8–12 GB GPUs at near-native speed — without 4-bit quantization artifacts.**
 
-Drop a single node (`StrataRing Offload`) right before `KSampler` to replace ComfyUI's per-tensor lowvram offloading with a **zero-allocation 2-slot contiguous pinned ring buffer** and **cross-step PCIe lookahead prefetch**.
+Drop a single node (`StrataRing Offload`) right before `KSampler` to replace per-tensor offloading with a **zero-allocation 2-slot contiguous 4 KB page-aligned pinned ring buffer**, **cross-step PCIe lookahead prefetch**, and **zero-allocation Tensor Core `addmm_` LoRA patching**.
+
+![Krea 2 + Kate (0.8) — 1024×1280: NVFP4 (Left) vs Original 26.28 GB BF16 via Strata Ring-Buffer (Right)](assets/krea2_kate_1024x1280_nvfp4_vs_bf16.png)
+*Krea 2 Turbo + Kate LoRA (0.8), `1024×1280`, identical prompt, seed (`42`), CLIP (`Qwen3-VL-4B`), sampler (`euler / simple`, 8 steps), and VAE. Left: 4-bit NVFP4 (`7.67 GB`, `21.93 s`, `8.05 GB` VRAM). Right: Original full-precision BF16 (`26.28 GB`) via StrataRing (`20.80 s`, `3.83 GB` peak VRAM, **94.6% DMA hidden**).*
 
 ---
 
@@ -10,16 +13,16 @@ Drop a single node (`StrataRing Offload`) right before `KSampler` to replace Com
 
 When a full-precision BF16 DiT model (12–26+ GB) doesn't fit in an 8–12 GB GPU, users normally face two bad choices:
 
-1. **4-bit quantization (NVFP4 / GGUF Q4)** — fits in VRAM, but often degrades micro-textures, faces, and LoRA fidelity ("the Temu version").
-2. **Stock per-tensor offloading** — issues hundreds of small uncoalesced PCIe transfers and allocator calls per step, leaving the GPU starved waiting on the bus.
+1. **4-bit quantization (NVFP4 / GGUF Q4)** — fits in VRAM, but degrades micro-textures, faces, and LoRA fidelity ("the Temu version").
+2. **Per-tensor or synchronous block offloading** — issues dozens of fragmented PCIe transfers, FP32 scratch allocations, or per-block `cuda.synchronize()` stalls, leaving the GPU starved waiting on the bus.
 
-**StrataRing** fixes the data path instead of compressing the weights:
+Nothing magical here — **StrataRing** applies classic GPU systems engineering cleanly to ComfyUI DiT models:
 
-- **1 coalesced `cudaMemcpyAsync` per DiT block:** Packs every block's parameters and buffers into a single 256-byte-aligned contiguous pinned host slab.
+- **1 coalesced `cudaMemcpyAsync` per DiT block:** Packs every block's parameters and buffers into a single 4 KB page-aligned, 256-byte-stride contiguous pinned host slab (`cudaMemoryTypeHost` / true hardware DMA).
 - **2-slot ping-pong GPU arena (zero runtime `cudaMalloc`):** Pre-allocates only 2 GPU block slabs; compute runs on slot `i & 1` while the dedicated DMA stream prefetches block `(i + 1) % N` into slot `(i + 1) & 1`.
-- **Cross-step lookahead prefetch:** While the last block of step `t` computes, block `0` of step `t + 1` is already arriving over PCIe — hiding **93–99% of PCIe transfer time** behind compute.
-- **Auto-hybrid interleaved VRAM cache:** If your GPU has spare VRAM beyond activations/VAE headroom, StrataRing pins evenly interleaved blocks permanently on GPU so DMA gets 2× compute windows between transfers.
-- **Immutable base slabs + instant LoRA switching:** Base weights stay 1× in pinned RAM (works on 32 GB RAM machines). LoRA patches are applied cleanly on GPU slots with exact parity — changing LoRA strength or swapping LoRAs takes milliseconds with zero repacking.
+- **Cross-step lookahead prefetch:** While the last block of step `t` computes, block `0` of step `t + 1` is already arriving over PCIe (supports both even and odd block counts) — hiding **92–99.5% of PCIe transfer time** behind compute.
+- **Zero-alloc Tensor Core `addmm_` LoRA patching on immutable base slabs:** Base weights stay 1× in pinned RAM (works on 32 GB RAM machines). Standard LoRA patches execute directly in-place on transient GPU slots via cuBLAS `addmm_` (**0 bytes** temporary FP32 VRAM, **0.003 s** LoRA swap without repacking, exact fallback to `comfy.lora.calculate_weight` for DoRA/LoHa/LoKr).
+- **Auto-hybrid interleaved VRAM cache + ComfyUI DynamicVRAM compatibility:** Pins evenly interleaved blocks in spare VRAM above headroom when available, exposes zero-copy `_save_to_state_dict()` so ComfyUI `LoraLoader` works on cached models, and runs cleanly alongside ComfyUI's default `DynamicVRAM (comfy-aimdo)` without requiring `--disable-dynamic-vram`.
 
 ---
 
@@ -35,10 +38,12 @@ Head-to-head on **Krea 2 Turbo BF16 (26.28 GB) + 224-key Kate LoRA (0.8)** in is
 | **4-bit NVFP4 Quant (no offload)** | 4-bit (7.67 GB) | 21.93 s | 8.05 GB | — | Visible quantization artifacts on faces/LoRA |
 | **`ComfyUI-StrataRing` (Pure Ring)** | **Full BF16 (26.28 GB)** | **21.38 s / 20.80 s** | **3.83 GB** | **94.6%** | **1.69× faster than stock, faster than NVFP4, 0.003 s LoRA swap** |
 
-Additional verification:
-- **Z-Image-Turbo BF16 (`12.31 GB`, `1536×1536`):** `~11.6 s`, `~2.0 GB` VRAM, **99.5% DMA hidden**.
+### Additional Live ComfyUI Verification
+- **Live `comfyui.service` E2E (`DynamicVRAM` enabled, `1024×1280`, Krea 2 BF16 + Kate LoRA `0.8`, including VAE decode):**
+  - Warm prompt end-to-end: **`21.70 s`** (`21.00 s` sampling, `ring_VRAM = 1656 MB`, **92.9% DMA hidden**).
+- **Z-Image-Turbo BF16 (`12.31 GB`, `1536×1536`):** `~11.6 s`, `~2.0 GB` peak VRAM, **99.5% DMA hidden**.
 - **Bit-exact parity:** `max_abs_diff = 0.000000` (Base BF16 vs restored Base BF16 after attaching & removing 224-key LoRA).
-- **Verified hardware DMA:** `cudaPointerGetAttributes` confirms `cudaMemoryTypeHost` (page-locked DMA, 4 KB page-aligned slabs, `0.23 ms` CPU launch for `828 MB` async copy).
+- **Verified hardware DMA:** `cudaPointerGetAttributes` confirms `type=1 (cudaMemoryTypeHost / PINNED_DMA)`, 4 KB page-aligned slabs (`data_ptr() % 4096 == 0`), `0.23 ms` CPU launch overhead for an `828 MB` async copy (`89.3 ms` GPU Copy Engine transfer at `9.72 GB/s`).
 
 ---
 

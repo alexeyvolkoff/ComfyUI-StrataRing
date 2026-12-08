@@ -364,6 +364,9 @@ class StrataRingOffload:
         # Tell ComfyUI's VRAM manager the true compact GPU size (head/tail + 2 ring slabs per ring)
         ring_min_vram = sum(2 * r.slab_bytes for r in rings.values())
         m.size = mm.module_size(m.model) + ring_min_vram
+        # Ensure mixed-precision head/tail layers (e.g. FP32 `self.first` in Krea 2 BF16 under aimdo/DynamicVRAM)
+        # always auto-cast to the activation dtype cleanly when full-loaded on GPU.
+        m.force_cast_weights = True
 
         # Per-clone runtime state stored in closure
         state: dict[str, Any] = {

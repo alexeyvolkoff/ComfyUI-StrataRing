@@ -127,7 +127,8 @@ def inspect_homogeneous_module_list(
     if not entries:
         return None
 
-    slab_bytes = (offset + 255) & ~255
+    # Pad total slab size to OS 4 KB page boundary for clean page-locked DMA transfers
+    slab_bytes = (offset + 4095) & ~4095
     total_bytes = slab_bytes * n
     if total_bytes < min_total_bytes:
         return None

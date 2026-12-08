@@ -23,16 +23,22 @@ When a full-precision BF16 DiT model (12–26+ GB) doesn't fit in an 8–12 GB G
 
 ---
 
-## Measured Results (RTX 5070 12 GB, PCIe Gen4 ~25 GB/s H2D, 8 steps)
+## Measured Results (RTX 5070 12 GB, PCIe ~9.7 GB/s H2D, 8 steps, `1024×1280`)
 
-| Model & Resolution | Mode | Weight Size | Sampling Time | Peak VRAM | PCIe DMA Hidden |
-|---|---|---:|---:|---:|---:|
-| **Krea 2 Turbo BF16 + Kate LoRA (0.8)**, `1024×1280` | Stock ComfyUI BF16 | 26.28 GB | 33.14 s | 10.25 GB | — |
-| **Krea 2 Turbo NVFP4 + Kate LoRA (0.8)**, `1024×1280` | 4-bit Quant (no offload) | 7.67 GB | 21.93 s | 8.05 GB | — |
-| **Krea 2 Turbo BF16 + Kate LoRA (0.8)**, `1024×1280` | **StrataRing Pure Ring** | **26.28 GB** | **21.09 s** | **3.62 GB** | **93.2%** |
-| **Z-Image-Turbo BF16**, `1536×1536` | **StrataRing Pure Ring** | **12.31 GB** | **~11.6 s** | **~2.0 GB** | **99.5%** |
+Head-to-head on **Krea 2 Turbo BF16 (26.28 GB) + 224-key Kate LoRA (0.8)** in isolated ComfyUI runs (with ~5.3 GB VRAM occupied by background desktop/Ollama):
 
-Bit-exact parity vs stock ComfyUI BF16 (`max_abs_diff = 0.0 / 255` on base BF16).
+| Contender | Precision | Cold / Warm Sampling | Peak VRAM | PCIe DMA Hidden | Notes |
+|---|---|---:|---:|---:|---|
+| **Stock ComfyUI (`--async-offload 2`)** | Full BF16 (26.28 GB) | 37.20 s / 35.06 s | 5.12 GB | — | Per-tensor offload + FP32 `LowVramPatch` |
+| **Stock ComfyUI (`DynamicVRAM / aimdo`)** | Full BF16 (26.28 GB) | *crashes* | — | — | `krea2 self.first`: BFloat16 vs Float mismatch |
+| **`ComfyUI-JITBlockSwap` (`BlockSwapKrea2`)** | Full BF16 (26.28 GB) | *crashes / sync* | — | 0% (sync) | `non_blocking=False` + `cuda.synchronize()` per block; hit `cudaErrorInvalidValue` in `partially_load` |
+| **4-bit NVFP4 Quant (no offload)** | 4-bit (7.67 GB) | 21.93 s | 8.05 GB | — | Visible quantization artifacts on faces/LoRA |
+| **`ComfyUI-StrataRing` (Pure Ring)** | **Full BF16 (26.28 GB)** | **21.38 s / 20.80 s** | **3.83 GB** | **94.6%** | **1.69× faster than stock, faster than NVFP4, 0.003 s LoRA swap** |
+
+Additional verification:
+- **Z-Image-Turbo BF16 (`12.31 GB`, `1536×1536`):** `~11.6 s`, `~2.0 GB` VRAM, **99.5% DMA hidden**.
+- **Bit-exact parity:** `max_abs_diff = 0.000000` (Base BF16 vs restored Base BF16 after attaching & removing 224-key LoRA).
+- **Verified hardware DMA:** `cudaPointerGetAttributes` confirms `cudaMemoryTypeHost` (page-locked DMA, 4 KB page-aligned slabs, `0.23 ms` CPU launch for `828 MB` async copy).
 
 ---
 

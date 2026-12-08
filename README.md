@@ -7,7 +7,7 @@ Drop a single node (`StrataRing Offload`) right before `KSampler` to replace per
 *Inspired by [Strata](https://github.com/Niko1221/Strata) — applying tiered memory streaming and async lookahead to full-precision Diffusion Transformers in ComfyUI.*
 
 ![Krea 2 + Kate (0.8) — 1024×1280: NVFP4 (Left) vs Original 26.28 GB BF16 via Strata Ring-Buffer (Right)](assets/krea2_kate_1024x1280_nvfp4_vs_bf16.png)
-*Krea 2 Turbo + Kate LoRA (0.8), `1024×1280`, identical prompt, seed (`42`), CLIP (`Qwen3-VL-4B`), sampler (`euler / simple`, 8 steps), and VAE. Left: 4-bit NVFP4 (`7.67 GB`, `21.93 s`, `8.05 GB` VRAM). Right: Original full-precision BF16 (`26.28 GB`) via StrataRing (`20.80 s`, `3.83 GB` peak VRAM, **94.6% DMA hidden**).*
+*Krea 2 Turbo + Kate LoRA (0.8), `1024×1280`, identical prompt, seed (`77`), CLIP (`Qwen3-VL-4B`), sampler (`euler / simple`, 8 steps), and VAE, with unscaled `376×376` 1:1 native pixel crops. Left: 4-bit NVFP4 (`7.67 GB`, `21.93 s`, `8.05 GB` VRAM). Right: Original full-precision BF16 (`26.28 GB`) via StrataRing (`21.09 s`, `3.63 GB` peak VRAM, **93.0% DMA hidden**).*
 
 ---
 

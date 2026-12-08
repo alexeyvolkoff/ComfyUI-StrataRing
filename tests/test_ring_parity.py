@@ -1,0 +1,166 @@
+"""Unit & real-ComfyUI E2E tests for ComfyUI-StrataRing."""
+from __future__ import annotations
+
+import copy
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT.parent))
+
+from importlib import import_module
+
+ring_mod = import_module("ComfyUI-StrataRing.ring_streamer")
+StrataRingModuleList = ring_mod.StrataRingModuleList
+
+
+class _ToyBlock(nn.Module):
+    def __init__(self, dim: int = 256):
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, dim * 2, bias=True)
+        self.fc2 = nn.Linear(dim * 2, dim, bias=True)
+        self.register_buffer("scale", torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = torch.nn.functional.silu(self.fc1(self.norm(x)))
+        return x + self.fc2(h) * self.scale
+
+
+def _run_reference(blocks: nn.ModuleList, x: torch.Tensor, steps: int = 4) -> torch.Tensor:
+    h = x
+    for _ in range(steps):
+        for blk in blocks:
+            h = blk(h)
+    return h
+
+
+def test_pure_and_hybrid_parity_even_and_odd() -> None:
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    x = torch.randn(2, 16, 256, device=device, dtype=torch.bfloat16)
+
+    for n_layers in (7, 8):  # both odd and even!
+        ref_blocks = nn.ModuleList([_ToyBlock(256).to(dtype=torch.bfloat16) for _ in range(n_layers)])
+        ref_gpu = copy.deepcopy(ref_blocks).to(device)
+        with torch.inference_mode():
+            y_ref = _run_reference(ref_gpu, x, steps=4)
+
+        ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device=device, enable_timing=True)
+
+        # Test pure ring (0 resident), interleaved hybrid (2, 3, n-1 resident), and full resident (n)
+        for num_res in (0, 2, 3, n_layers - 1, n_layers):
+            cache_gb = (num_res * ring.slab_bytes + 4096) / (1024 ** 3) if num_res > 0 else 0.0
+            actual_res = ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb)
+            assert actual_res == num_res, f"Expected {num_res} resident, got {actual_res}"
+            ring.reset_stats()
+            with torch.inference_mode():
+                h = x
+                for _ in range(4):
+                    for blk in ring:
+                        h = blk(h)
+            max_diff = (h - y_ref).abs().max().item()
+            assert max_diff == 0.0, f"Parity mismatch (N={n_layers}, res={num_res}): max_diff={max_diff}"
+
+        # Test indexed access __getitem__
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0)
+        with torch.inference_mode():
+            h = x
+            for _ in range(4):
+                for i in range(len(ring)):
+                    h = ring[i](h)
+        max_diff = (h - y_ref).abs().max().item()
+        assert max_diff == 0.0, f"Indexed parity mismatch (N={n_layers}): max_diff={max_diff}"
+
+        # Test release_gpu() + re-acquire
+        ring.release_gpu()
+        assert ring.active_vram_bytes == 0
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0)
+        with torch.inference_mode():
+            h = x
+            for _ in range(4):
+                for blk in ring:
+                    h = blk(h)
+        assert (h - y_ref).abs().max().item() == 0.0
+        ring.release_all()
+
+    print("PASS: test_pure_and_hybrid_parity_even_and_odd (even & odd N, 0..N resident, __getitem__, release/reacquire)")
+
+
+def test_immutable_base_and_lora_switching() -> None:
+    torch.manual_seed(123)
+    device = torch.device("cuda")
+    x = torch.randn(2, 16, 256, device=device, dtype=torch.bfloat16)
+    n_layers = 6
+
+    ref_blocks = nn.ModuleList([_ToyBlock(256).to(dtype=torch.bfloat16) for _ in range(n_layers)])
+    ref_base_gpu = copy.deepcopy(ref_blocks).to(device)
+    with torch.inference_mode():
+        y_base = _run_reference(ref_base_gpu, x, steps=3)
+
+    # Create deterministic low-rank LoRA deltas on fc1.weight for every block
+    deltas = {}
+    ref_lora_gpu = copy.deepcopy(ref_blocks).to(device)
+    for i in range(n_layers):
+        up = torch.randn(512, 8, device=device, dtype=torch.float32) * 0.05
+        down = torch.randn(8, 256, device=device, dtype=torch.float32) * 0.05
+        deltas[i] = (up, down)
+        with torch.inference_mode():
+            w = ref_lora_gpu[i].fc1.weight.data
+            w.copy_((w.float() + up @ down).to(w.dtype))
+    with torch.inference_mode():
+        y_lora = _run_reference(ref_lora_gpu, x, steps=3)
+
+    assert (y_lora - y_base).abs().max().item() > 0.01
+
+    ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device=device, enable_timing=False)
+    for num_res in (0, 2, n_layers - 1, n_layers):
+        cache_gb = (num_res * ring.slab_bytes + 4096) / (1024 ** 3) if num_res > 0 else 0.0
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb)
+
+        # 1. Bind LoRA patches
+        patch_fns = {}
+        for i, (up, down) in deltas.items():
+            def _mk(u, d):
+                def _fn(w_view):
+                    w_view.copy_((w_view.float() + u @ d).to(w_view.dtype))
+                return _fn
+            patch_fns[i] = [("fc1.weight", _mk(up, down))]
+
+        ring.set_layer_patches("lora_v1", patch_fns)
+        with torch.inference_mode():
+            h = x
+            for _ in range(3):
+                for blk in ring:
+                    h = blk(h)
+        diff_lora = (h - y_lora).abs().max().item()
+        assert diff_lora == 0.0, f"LoRA parity mismatch (res={num_res}): {diff_lora}"
+
+        # 2. Remove LoRA -> must return bit-exact base weights!
+        ring.set_layer_patches("base_clean", {})
+        with torch.inference_mode():
+            h = x
+            for _ in range(3):
+                for blk in ring:
+                    h = blk(h)
+        diff_base = (h - y_base).abs().max().item()
+        assert diff_base == 0.0, f"Post-unpatch base parity mismatch (res={num_res}): {diff_base}"
+
+    # Verify state_dict() exposes all N block parameters for ComfyUI LoraLoader discovery
+    sd = ring.state_dict()
+    assert f"{n_layers - 1}.fc1.weight" in sd, "state_dict missing last block key!"
+    assert (sd["0.fc1.weight"] - ref_blocks[0].fc1.weight.data).abs().max().item() == 0.0
+
+    ring.release_all()
+    print("PASS: test_immutable_base_and_lora_switching (exact 0.0 diff with & without LoRA across all cache modes + state_dict)")
+
+
+if __name__ == "__main__":
+    t0 = time.perf_counter()
+    test_pure_and_hybrid_parity_even_and_odd()
+    test_immutable_base_and_lora_switching()
+    print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

@@ -375,14 +375,23 @@ class StrataRingModuleList(nn.Module):
                 _pack_entry_into_slab(slab, src, e)
                 del src
                 # Free original CPU weight immediately to keep host RAM strictly ~1x
-                _set_nested_tensor(blk, e.name, torch.empty(0, dtype=e.dtype), is_param=e.is_param)
+                parent, leaf = _get_parent_and_leaf(blk, e.name)
+                empty = torch.empty(0, dtype=e.dtype)
+                if e.is_param:
+                    setattr(parent, leaf, nn.Parameter(empty, requires_grad=False))
+                else:
+                    parent._buffers[leaf] = empty
             self._host_slabs.append(slab)
             if i < 2:
                 self._slot_templates.append(blk)
+            else:
+                orig_blocks[i] = nn.Identity()
             p_map.clear()
             b_map.clear()
-            if _libc_trim is not None and (i & 7) == 7:
-                _libc_trim(0)
+            if self.slab_bytes >= 64 * 1024 * 1024 or (i & 3) == 3:
+                gc.collect()
+                if _libc_trim is not None:
+                    _libc_trim(0)
         self.pack_s: float = time.perf_counter() - t0
         if _libc_trim is not None:
             _libc_trim(0)

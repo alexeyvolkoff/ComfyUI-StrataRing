@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff and CPU-only torch
+        run: |
+          pip install ruff
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Lint
+        run: ruff check --select F,E9 .
+
+      # The parity tests need a CUDA GPU, which hosted runners don't have.
+      # This only checks that ComfyUI can import the package and build the node inputs.
+      - name: Import smoke test
+        working-directory: ..
+        run: |
+          python -c "
+          import importlib
+          pkg = importlib.import_module('ComfyUI-StrataRing')
+          for name, cls in pkg.NODE_CLASS_MAPPINGS.items():
+              cls.INPUT_TYPES()
+              print('ok', name)
+          "

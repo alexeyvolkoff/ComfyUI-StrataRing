@@ -101,7 +101,7 @@ Insert **`StrataRing Offload (Zero-Stall BF16)`** (`model_patches/memory`) **aft
 
 ### Supported Model Families
 
-Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16/FP32 tensors** OR **ComfyUI `QuantizedTensor` containers** (`int8_convrot`, `fp8`, `mxfp8`, `nvfp4`, `w4a8`, `w4a4_convrot`), including models that use ComfyUI's `make_prefetch_queue(list(self.blocks))` pattern:
+Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16/FP32/FP8 tensors** OR **ComfyUI `QuantizedTensor` containers** (`int8_convrot`, `fp8`, `mxfp8`, `nvfp4`, `w4a8`, `w4a4_convrot`), including models that use ComfyUI's `make_prefetch_queue(list(self.blocks))` pattern:
 - **MiniMax H3 Video + Audio** (`blocks`) — verified live E2E on `40.2 GB` BF16
 - **Krea 2 / Krea 2 Turbo** (`blocks`) — verified live E2E on `26.28 GB` BF16, `13.5 GB` INT8, and `7.67 GB` NVFP4
 - **Z-Image / Lumina 2** (`layers`) — verified live E2E on `12.31 GB` BF16
@@ -109,6 +109,8 @@ Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16
 - **Flux / Chroma / HunyuanVideo** (`double_blocks` + `single_blocks`)
 - **Wan 2.1 / Wan 2.2 / Anima / Cosmos / CogVideoX** (`blocks`)
 - **Qwen-Image** (`transformer_blocks`)
+
+*(Note: On plain `float8_e4m3fn` / `float8_e5m2` checkpoints, LoRAs are computed in ComfyUI's LoRA compute dtype on a temporary copy of each patched weight and written back with ComfyUI's seeded stochastic rounding, so they cost one transient weight-sized buffer per layer instead of zero.)*
 
 *(Note: Blocks are freed incrementally during slab packing to keep peak host RAM close to ~1× model size. External GGUF/bitsandbytes custom wrappers outside ComfyUI's `QuantizedTensor` are skipped.)*
 

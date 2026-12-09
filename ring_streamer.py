@@ -348,9 +348,23 @@ class StrataRingModuleList(nn.Module):
         self.total_gb: float = total_bytes / 1e9
         self.has_quantized_weights: bool = any(e.quant is not None for e in entries)
 
-        # 1. Pack all N blocks into immutable 256-byte-aligned pinned host slabs
+        # 1. Pack all N blocks into immutable 256-byte-aligned pinned host slabs,
+        #    releasing each original unpinned block IMMEDIATELY after copying so
+        #    peak host RAM stays ~1.0x model size instead of spiking to 2.0x!
+        import copy as _copy
+        import ctypes as _ctypes
+
+        _libc_trim = None
+        try:
+            _libc = _ctypes.CDLL("libc.so.6")
+            if hasattr(_libc, "malloc_trim"):
+                _libc_trim = _libc.malloc_trim
+        except Exception:
+            pass
+
         t0 = time.perf_counter()
         self._host_slabs: list[torch.Tensor] = []
+        self._slot_templates: list[nn.Module] = []
         for i in range(self._n_layers):
             blk = orig_blocks[i]
             p_map = dict(blk.named_parameters())
@@ -359,21 +373,25 @@ class StrataRingModuleList(nn.Module):
             for e in self._entries:
                 src = p_map[e.name].data if e.is_param else b_map[e.name]
                 _pack_entry_into_slab(slab, src, e)
-            self._host_slabs.append(slab)
-        self.pack_s: float = time.perf_counter() - t0
-
-        # 2. Keep lightweight template block shells (orig_blocks[0..1]) plus a clean
-        #    0-byte blueprint shell so resident blocks can be deep-copied with 0 bytes
-        #    of GPU allocation (and without cloning live QuantizedTensors).
-        import copy as _copy
-
-        self._slot_templates: list[nn.Module] = [orig_blocks[0], orig_blocks[1]]
-        for blk in self._slot_templates:
-            for e in self._entries:
+                del src
+                # Free original CPU weight immediately to keep host RAM strictly ~1x
                 _set_nested_tensor(blk, e.name, torch.empty(0, dtype=e.dtype), is_param=e.is_param)
+            self._host_slabs.append(slab)
+            if i < 2:
+                self._slot_templates.append(blk)
+            p_map.clear()
+            b_map.clear()
+            if _libc_trim is not None and (i & 7) == 7:
+                _libc_trim(0)
+        self.pack_s: float = time.perf_counter() - t0
+        if _libc_trim is not None:
+            _libc_trim(0)
+
+        # 2. Keep a clean 0-byte blueprint shell so resident blocks can be deep-copied
+        #    with 0 bytes of GPU allocation (and without cloning live QuantizedTensors).
         self._blueprint_shell: nn.Module = _copy.deepcopy(self._slot_templates[0])
 
-        # Free all original unpinned block weights immediately (RAM stays at 1x model size)
+        # Detach empty original shells from orig_blocks
         for i in range(self._n_layers - 1, -1, -1):
             del orig_blocks[i]
         gc.collect()

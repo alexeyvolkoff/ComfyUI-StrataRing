@@ -580,12 +580,24 @@ class StrataRingOffload:
 
             # Split VRAM budget across rings if a dual-stream model has >1 ModuleList
             n_rings = len(rings)
+            effective_headroom_gb = float(vram_headroom_gb)
             if vram_cache_mode == "pure_ring_min_vram":
                 per_ring_cache = 0.0
             elif vram_cache_mode == "manual_gb":
                 per_ring_cache = max(0.0, float(manual_cache_gb)) / n_rings
             else:
                 per_ring_cache = -1.0  # auto_hybrid
+                dm_name_l = type(dm).__name__.lower()
+                _VIDEO_MODEL_HINTS = ("minimax", "wan", "ltx", "hunyuanvideo", "cogvideo", "cosmos")
+                if any(h in dm_name_l for h in _VIDEO_MODEL_HINTS) and effective_headroom_gb < 8.0:
+                    if not state.get("logged_video_headroom"):
+                        print(
+                            f"[StrataRing] Video model detected ({type(dm).__name__}): raising auto_hybrid "
+                            f"headroom floor from {effective_headroom_gb:.1f} GB to 8.0 GB for video activations",
+                            flush=True,
+                        )
+                        state["logged_video_headroom"] = True
+                    effective_headroom_gb = 8.0
 
             for attr, ring in rings.items():
                 # In auto_hybrid with >1 ring, reserve space for the other rings' 2 slabs too
@@ -595,7 +607,7 @@ class StrataRingOffload:
                 ring.ensure_gpu_ready(
                     device=dev,
                     cache_vram_gb=per_ring_cache,
-                    vram_headroom_gb=float(vram_headroom_gb) + extra_other_rings_gb,
+                    vram_headroom_gb=effective_headroom_gb + extra_other_rings_gb,
                     enable_timing=bool(log_stats),
                 )
                 if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:

@@ -320,10 +320,44 @@ def test_quantized_tensor_int8_convrot_parity_and_lora():
     print("PASS: test_quantized_tensor_int8_convrot_parity_and_lora (exact 0.0 diff + LoRA weight_function)")
 
 
+def test_streamed_large_lora_zero_vram_parity() -> None:
+    """Verify `stream_from_cpu=True` LoRA op matches GPU-resident LoRA op bit-for-bit with 0 resident VRAM."""
+    nodes_mod = import_module("ComfyUI-StrataRing.nodes")
+    torch.manual_seed(777)
+    device = torch.device("cuda")
+    w_base = torch.randn(512, 256, device=device, dtype=torch.bfloat16)
+    up = torch.randn(512, 32, dtype=torch.bfloat16) * 0.05
+    down = torch.randn(32, 256, dtype=torch.bfloat16) * 0.05
+    patch_item = (1.0, ("lora", (up, down, 32.0, None, None, None)), 1.0, None, None)
+
+    torch.cuda.synchronize()
+    mem_before = torch.cuda.memory_allocated()
+    op_streamed = nodes_mod._try_build_fast_lora_op(patch_item, device, torch.bfloat16, stream_from_cpu=True)
+    torch.cuda.synchronize()
+    mem_after_streamed = torch.cuda.memory_allocated()
+    assert op_streamed is not None
+    assert mem_after_streamed == mem_before, (
+        f"Expected 0 resident VRAM for streamed LoRA, got {mem_after_streamed - mem_before} bytes"
+    )
+
+    op_gpu = nodes_mod._try_build_fast_lora_op(patch_item, device, torch.bfloat16, stream_from_cpu=False)
+    assert op_gpu is not None
+
+    w1 = w_base.clone()
+    w2 = w_base.clone()
+    with torch.inference_mode():
+        op_gpu(w1)
+        op_streamed(w2)
+    diff = (w1 - w2).abs().max().item()
+    assert diff == 0.0, f"Streamed vs GPU LoRA mismatch: {diff}"
+    print("PASS: test_streamed_large_lora_zero_vram_parity (0 B resident VRAM, exact 0.0 diff)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
     test_immutable_base_and_lora_switching()
     test_minimax_h3_ltx2_prefetch_queue_pattern()
     test_quantized_tensor_int8_convrot_parity_and_lora()
+    test_streamed_large_lora_zero_vram_parity()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

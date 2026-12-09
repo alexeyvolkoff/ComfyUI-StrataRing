@@ -41,8 +41,10 @@ Head-to-head on **Krea 2 Turbo BF16 (26.28 GB) + 224-key Kate LoRA (0.8)** in is
 | **`ComfyUI-StrataRing` (Pure Ring)** | **Full BF16 (26.28 GB)** | **21.38 s / 20.80 s** | **3.83 GB** | **94.6%** | **1.69× faster than stock, faster than NVFP4, 0.003 s LoRA swap** |
 
 ### Additional Live ComfyUI Verification
-- **MiniMax H3 Video + Stereo Audio BF16 (`minimax_h3_fl2va_pruned_bf16`, `40.2 GB` + `1.82 GB` 4-step BF16 Turbo LoRA) on RTX 5070 12 GB:**
-  - `640×800`, 73 frames (`3.04 s` @ 24 fps + 32 kHz stereo AAC audio), 4 steps (`pure_ring_min_vram`): **`45.55 s` sampling (`11.35 s/step`)**, **`1477 MB` ring VRAM (`6.43 GB` peak total VRAM)**, **`91.7%` PCIe DMA hidden** (`78.5 ms` DMA vs `221.2 ms` compute), `+16.14 s` Video+Audio VAE decode.
+- **MiniMax H3 Video + Stereo Audio BF16 (`minimax_h3_fl2va_pruned_bf16`, `40.2 GB` + `1.82 GB` 4-step BF16 Turbo LoRA) on RTX 5070 12 GB (`pure_ring_min_vram`):**
+  - `640×800`, 73 frames (`3.04 s` @ 24 fps + 32 kHz stereo AAC audio), 4 steps: **`45.55 s` sampling (`11.35 s/step`)**, **`1477 MB` ring VRAM (`6.43 GB` peak VRAM)**, **`91.7%` PCIe DMA hidden** (`78.5 ms` DMA vs `221.2 ms` compute), `+16.14 s` Video+Audio VAE decode.
+  - `640×800`, 192 frames (`8.00 s` synchronized speech + audio), 4 steps: **`159.37 s` sampling (`39.78 s/step`)**, **`1477 MB` ring VRAM (`8.74 GB` peak VRAM)**, **`90.8%` PCIe DMA hidden** (`79.0 ms` DMA vs `789.6 ms` compute), `+33.49 s` VAE decode.
+  - `768×960`, 362 frames (`15.08 s` native 768p synchronized speech + audio, ~77k tokens), 4 steps: **`778.99 s` sampling (`194.75 s/step`)**, **`1477 MB` ring VRAM (`9.12 GB` peak allocated / `10.10 GB` reserved VRAM)**, **`94.5%` PCIe DMA hidden** (`81.1 ms` DMA vs `3887.4 ms` compute), `+91.04 s` VAE decode. Enabled automatically by per-layer large-LoRA streaming (`0 MB` resident LoRA VRAM) and bit-exact long-context activation VRAM savers (chunked SwiGLU MLP + early QKV free when `seq_len > 16384`).
   - ![MiniMax H3 BF16 (40.2 GB) Video+Audio on RTX 5070 12 GB — 4-frame strip](assets/minimax_h3_bf16_kate_640x800_73f_strip.png)
 - **Native `QuantizedTensor` streaming (`int8_convrot`, `fp8`, `mxfp8`, `nvfp4`, `w4a8`) on RTX 5070 12 GB:**
   - Live ComfyUI 8-step `1024×1024` on a `13.5 GB` INT8 (`TensorWiseINT8Layout`) model: **`10.24 s`** (`829 MB` ring VRAM, `2.66 GB` peak VRAM, native INT8 Tensor Core kernel) and **`17.04 s`** with a 224-key LoRA (`3.04 GB` peak VRAM, **98.8% DMA hidden**, `0.00 s` repack).

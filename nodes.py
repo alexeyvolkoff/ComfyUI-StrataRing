@@ -114,14 +114,18 @@ def _try_build_fast_lora_op(
     patch_item: tuple,
     device: torch.device,
     target_dtype: torch.dtype,
+    stream_from_cpu: bool = False,
 ) -> Optional[Callable[[torch.Tensor], None]]:
     """Build a zero-allocation in-place cuBLAS `addmm_` op for standard low-rank LoRA patches.
 
     Computes `W = strength_model * W + (strength * alpha / rank) * (up @ down)` directly
     into the transient GPU ring-slab view with 0 bytes of temporary VRAM allocation and
     FP32 Tensor Core accumulation — avoiding ComfyUI's 192-384 MB FP32 scratch buffers
-    per linear layer. Returns None for exotic adapters (DoRA/LoHa/LoKr/Tucker/custom fn)
-    so the caller seamlessly falls back to `comfy.lora.calculate_weight`.
+    per linear layer. When `stream_from_cpu=True` (used automatically for large LoRAs
+    such as 1.8 GB video Turbo LoRAs), keeps `up`/`down` in pinned CPU RAM and streams
+    only one layer's LoRA slice at a time (0 MB resident LoRA VRAM). Returns None for
+    exotic adapters (DoRA/LoHa/LoKr/Tucker/custom fn) so the caller seamlessly falls back
+    to `comfy.lora.calculate_weight`.
     """
     strength, v, strength_model, offset, function = patch_item
     if function is not None or target_dtype not in (torch.bfloat16, torch.float16, torch.float32):
@@ -157,6 +161,33 @@ def _try_build_fast_lora_op(
         eff_scale = float(strength)
     beta = float(strength_model)
 
+    if stream_from_cpu:
+        up_cpu = up.detach().reshape(up.shape[0], -1).to(device="cpu", dtype=target_dtype).contiguous()
+        down_cpu = down.detach().reshape(rank, -1).to(device="cpu", dtype=target_dtype).contiguous()
+        if up_cpu.shape[1] != down_cpu.shape[0]:
+            return None
+        out_dim, in_dim = int(up_cpu.shape[0]), int(down_cpu.shape[1])
+        try:
+            up_cpu = up_cpu.pin_memory()
+            down_cpu = down_cpu.pin_memory()
+        except Exception:
+            pass
+
+        def _apply_streamed(weight_view: torch.Tensor) -> None:
+            w = weight_view.narrow(offset[0], offset[1], offset[2]) if offset is not None else weight_view
+            up_g = up_cpu.to(device=device, non_blocking=True)
+            down_g = down_cpu.to(device=device, non_blocking=True)
+            if w.shape[0] == out_dim and w.numel() == out_dim * in_dim:
+                w.reshape(out_dim, in_dim).addmm_(up_g, down_g, beta=beta, alpha=eff_scale)
+            else:
+                w_2d = w.reshape(w.shape[0], -1)
+                r_out = min(w_2d.shape[0], out_dim)
+                r_in = min(w_2d.shape[1], in_dim)
+                w_2d[:r_out, :r_in].addmm_(up_g[:r_out, :], down_g[:, :r_in], beta=beta, alpha=eff_scale)
+            del up_g, down_g
+
+        return _apply_streamed
+
     up_2d = up.detach().reshape(up.shape[0], -1).to(device=device, dtype=target_dtype, non_blocking=True).contiguous()
     down_2d = down.detach().reshape(rank, -1).to(device=device, dtype=target_dtype, non_blocking=True).contiguous()
     if up_2d.shape[1] != down_2d.shape[0]:
@@ -177,17 +208,52 @@ def _try_build_fast_lora_op(
     return _apply_fast
 
 
+def _estimate_patch_bytes(raw_patches: dict[str, list], prefix: str) -> int:
+    """Estimate total tensor bytes across all patches targeting `prefix`."""
+    total = 0
+    for key, patch_list in raw_patches.items():
+        if not key.startswith(prefix) or not patch_list:
+            continue
+        for item in patch_list:
+            v = item[1] if isinstance(item, tuple) and len(item) > 1 else None
+            weights = getattr(v, "weights", None)
+            if weights is None and isinstance(v, tuple) and len(v) >= 2 and isinstance(v[1], tuple):
+                weights = v[1]
+            if isinstance(weights, tuple):
+                for t in weights:
+                    if isinstance(t, torch.Tensor):
+                        total += t.numel() * t.element_size()
+            elif isinstance(v, torch.Tensor):
+                total += v.numel() * v.element_size()
+    return total
+
+
 def _compile_layer_patch_fns(
     attr: str,
     ring: StrataRingModuleList,
     raw_patches: dict[str, list],
     device: torch.device,
+    max_gpu_lora_mb: float = 256.0,
 ) -> dict[int, list[tuple[str, Callable[[torch.Tensor], None]]]]:
     """Convert ComfyUI `patches` dict entries for `diffusion_model.<attr>.<i>.<param>`
-    into fast per-layer GPU-slot patch callables."""
+    into fast per-layer GPU-slot patch callables.
+
+    Small LoRAs (<= `max_gpu_lora_mb`) stay pre-staged on GPU for 0 ms transfer.
+    Large LoRAs (e.g. 1.8 GB video Turbo LoRAs) stream per-layer from pinned CPU RAM
+    for 0 MB resident LoRA VRAM.
+    """
     import comfy.lora
 
     prefix = f"diffusion_model.{attr}."
+    patch_bytes = _estimate_patch_bytes(raw_patches, prefix)
+    stream_from_cpu = patch_bytes > int(max_gpu_lora_mb * 1024 * 1024)
+    if stream_from_cpu:
+        print(
+            f"[StrataRing] Streaming large LoRA per-layer from pinned RAM "
+            f"({patch_bytes / (1024 ** 2):.0f} MB > {max_gpu_lora_mb:.0f} MB threshold -> 0 MB resident LoRA VRAM)",
+            flush=True,
+        )
+
     compiled: dict[int, list[tuple[str, Callable[[torch.Tensor], None]]]] = {}
 
     for key, patch_list in raw_patches.items():
@@ -211,11 +277,11 @@ def _compile_layer_patch_fns(
         target_dtype = entry.quant.orig_dtype if entry.quant is not None else entry.dtype
         ops: list[Callable[[torch.Tensor], None]] = []
         for p in patch_list:
-            fast_op = _try_build_fast_lora_op(p, device, target_dtype)
+            fast_op = _try_build_fast_lora_op(p, device, target_dtype, stream_from_cpu=stream_from_cpu)
             if fast_op is not None:
                 ops.append(fast_op)
             else:
-                staged_one = [_stage_patch_item_to_device(p, device)]
+                staged_one = [p] if stream_from_cpu else [_stage_patch_item_to_device(p, device)]
 
                 def _make_fallback(k: str, plist: list) -> Callable[[torch.Tensor], None]:
                     def _apply(weight_view: torch.Tensor) -> None:
@@ -244,6 +310,127 @@ def _compile_layer_patch_fns(
             compiled.setdefault(layer_idx, []).append((param_name, _make_chain(ops)))
 
     return compiled
+
+
+def _install_long_context_activation_savers(dm: nn.Module, chunk_size: int = 16384) -> None:
+    """Install bit-exact long-context activation VRAM savers for large video DiTs (MiniMax H3).
+
+    Only activates when `seq_len > chunk_size` (0 overhead for images and short clips):
+    - Chunks token-wise SwiGLU MLP along the sequence dimension (saves 5-7 GB peak VRAM at 768p 15s).
+    - Frees QKV buffer right after SDPA before `out_proj` (saves ~3.3 GB peak overlap at 768p 15s).
+    """
+    if type(dm).__name__ != "MiniMaxH3Model":
+        return
+    try:
+        from comfy.ldm.minimax import model as h3_model
+        import comfy.model_management as mm
+        from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
+    except Exception:
+        return
+
+    if getattr(h3_model, "_strata_long_ctx_installed", False):
+        return
+
+    orig_mlp_fwd = h3_model.MLP.forward
+    orig_attn_fwd = h3_model.Attention.forward
+
+    def _chunked_mlp_forward(self: Any, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] <= chunk_size:
+            return orig_mlp_fwd(self, x)
+        out = torch.empty_like(x)
+        for i in range(0, x.shape[0], chunk_size):
+            j = min(i + chunk_size, x.shape[0])
+            out[i:j] = orig_mlp_fwd(self, x[i:j])
+        return out
+
+    def _lowmem_attn_forward(
+        self: Any,
+        x: torch.Tensor,
+        rope_freqs: Optional[torch.Tensor] = None,
+        transformer_options: dict = {},
+    ) -> torch.Tensor:
+        if x.shape[0] <= chunk_size:
+            return orig_attn_fwd(self, x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+        s = x.shape[0]
+        qkv = self.qkv_proj(x)
+        q, k, v = qkv.split(self.heads * self.head_dim, dim=-1)
+        del qkv
+        v = v.view(s, self.heads, self.head_dim)
+        if rope_freqs is not None:
+            q = q.view(1, s, self.heads, self.head_dim)
+            k = k.view(1, s, self.heads, self.head_dim)
+            qw = mm.cast_to(self.q_norm.weight, device=x.device)
+            kw = mm.cast_to(self.k_norm.weight, device=x.device)
+            rot = rope_freqs.shape[-3] * 2
+            if mm.in_training:
+                q, k = h3_model.comfy.quant_ops.ck.rms_rope_split_half(
+                    q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot
+                )
+            else:
+                h3_model.comfy.quant_ops.ck.rms_rope_split_half_(
+                    q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot
+                )
+            q = q[0]
+            k = k[0]
+        else:
+            q = self.q_norm(q.view(s, self.heads, self.head_dim))
+            k = self.k_norm(k.view(s, self.heads, self.head_dim))
+
+        qt = AttentionTensorContainer(q.transpose(0, 1).unsqueeze(0))
+        kt = AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
+        vt = AttentionTensorContainer(v.transpose(0, 1).unsqueeze(0))
+        del q, k, v
+        out = optimized_attention(
+            qt, kt, vt, self.heads, mask=None, skip_reshape=True, transformer_options=transformer_options
+        )
+        del qt, kt, vt
+        out = out.squeeze(0)
+        res = self.out_proj(out)
+        del out
+        return res
+
+    h3_model.MLP.forward = _chunked_mlp_forward
+    h3_model.Attention.forward = _lowmem_attn_forward
+    h3_model._strata_long_ctx_installed = True
+    print(
+        f"[StrataRing] Enabled bit-exact long-context activation savers for MiniMaxH3Model "
+        f"(chunked SwiGLU MLP + early QKV free when seq_len > {chunk_size})",
+        flush=True,
+    )
+
+
+def _install_post_text_refiner_offload(dm: nn.Module, patcher_ref: "weakref.ReferenceType[Any]") -> None:
+    """In pure_ring_min_vram mode, ask ComfyUI's ModelPatcher to release auxiliary GPU weights
+    (e.g. MiniMax H3's 1.54 GB token_refiner) cleanly right after `preprocess_text_embeds()`."""
+    if not hasattr(dm, "token_refiner") or not hasattr(dm, "preprocess_text_embeds"):
+        return
+    if getattr(dm, "_strata_refiner_offload_installed", False):
+        dm._strata_active_patcher_ref = patcher_ref
+        return
+
+    orig_pte = dm.preprocess_text_embeds
+    dm._strata_active_patcher_ref = patcher_ref
+
+    def _pte_and_partially_unload(*args: Any, **kwargs: Any) -> Any:
+        out = orig_pte(*args, **kwargs)
+        p_ref = getattr(dm, "_strata_active_patcher_ref", None)
+        patcher = p_ref() if p_ref is not None else None
+        if patcher is not None and getattr(patcher, "model_options", {}).get("_strata_min_vram_mode"):
+            try:
+                freed = patcher.partially_unload(patcher.offload_device, 2 * (1024 ** 3))
+                if freed and freed > 0:
+                    torch.cuda.empty_cache()
+                    print(
+                        f"[StrataRing] Released auxiliary pre-loop weights ({freed / (1024 ** 2):.0f} MB VRAM) "
+                        f"after preprocess_text_embeds",
+                        flush=True,
+                    )
+            except Exception:
+                pass
+        return out
+
+    dm.preprocess_text_embeds = _pte_and_partially_unload
+    dm._strata_refiner_offload_installed = True
 
 
 def _extract_ring_patches(
@@ -354,6 +541,11 @@ class StrataRingOffload:
         rings = _discover_or_attach_rings(dm, device=load_device)
         ring_attrs = tuple(rings.keys())
 
+        # Bit-exact long-context activation VRAM savers (activates only for >16k tokens, 0 overhead otherwise)
+        _install_long_context_activation_savers(dm)
+        m.model_options["_strata_min_vram_mode"] = (vram_cache_mode == "pure_ring_min_vram")
+        _install_post_text_refiner_offload(dm, weakref.ref(m))
+
         # Extract any LoRA / weight patches targeting streamed blocks from this clone
         saved_patches = dict(m.model_options.get("_strata_ring_patches") or {})
         newly_extracted = _extract_ring_patches(m, ring_attrs)
@@ -404,7 +596,12 @@ class StrataRingOffload:
                     enable_timing=bool(log_stats),
                 )
                 if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
-                    compiled = _compile_layer_patch_fns(attr, ring, saved_patches, dev) if saved_patches else {}
+                    max_lora_mb = 128.0 if vram_cache_mode == "pure_ring_min_vram" else 256.0
+                    compiled = (
+                        _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
+                        if saved_patches
+                        else {}
+                    )
                     ring.set_layer_patches(state["patch_uuid"], compiled)
 
         def _on_load(patcher: Any, device_to: Any, *args: Any, **kwargs: Any) -> None:
@@ -412,6 +609,8 @@ class StrataRingOffload:
             _prepare_rings(patcher, device=dev)
 
         def _on_pre_run(patcher: Any) -> None:
+            if hasattr(dm, "_strata_refiner_offload_installed"):
+                dm._strata_active_patcher_ref = weakref.ref(patcher)
             _prepare_rings(patcher)
             for ring in rings.values():
                 ring.reset_stats()

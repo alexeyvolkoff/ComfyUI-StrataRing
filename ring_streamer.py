@@ -25,6 +25,7 @@ Key architectural properties:
 """
 from __future__ import annotations
 
+import dataclasses
 import gc
 import time
 from dataclasses import dataclass
@@ -35,6 +36,34 @@ import torch.nn as nn
 
 
 @dataclass(frozen=True)
+class _QuantParamField:
+    field_name: str
+    shape: torch.Size
+    dtype: torch.dtype
+    offset: int
+    nbytes: int
+
+
+@dataclass(frozen=True)
+class _QuantMeta:
+    """Zero-dependency descriptor for ComfyUI `QuantizedTensor` subclasses
+    (int8_convrot, fp8_e4m3/e5m2, mxfp8, nvfp4, w4a8, w4a4_convrot)."""
+
+    qt_cls: type
+    layout_cls: str
+    params_cls: type
+    scalar_fields: tuple[tuple[str, Any], ...]
+    tensor_fields: tuple[_QuantParamField, ...]
+
+    @property
+    def orig_dtype(self) -> torch.dtype:
+        for k, v in self.scalar_fields:
+            if k == "orig_dtype" and isinstance(v, torch.dtype):
+                return v
+        return torch.bfloat16
+
+
+@dataclass(frozen=True)
 class _SlabEntry:
     name: str
     shape: torch.Size
@@ -42,6 +71,49 @@ class _SlabEntry:
     offset: int
     nbytes: int
     is_param: bool
+    quant: Optional[_QuantMeta] = None
+
+
+def _is_quantized_tensor(t: Any) -> bool:
+    return (
+        type(t) is not torch.Tensor
+        and isinstance(t, torch.Tensor)
+        and hasattr(t, "_qdata")
+        and hasattr(t, "_layout_cls")
+        and hasattr(t, "_params")
+        and type(t._qdata) is torch.Tensor
+        and isinstance(t._layout_cls, str)
+        and dataclasses.is_dataclass(t._params)
+    )
+
+
+def _materialize_entry_view(slab: torch.Tensor, e: _SlabEntry) -> torch.Tensor:
+    qdata = slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape)
+    if e.quant is None:
+        return qdata
+    q = e.quant
+    p_kwargs = dict(q.scalar_fields)
+    for tf in q.tensor_fields:
+        p_kwargs[tf.field_name] = slab[tf.offset : tf.offset + tf.nbytes].view(tf.dtype).view(tf.shape)
+    return q.qt_cls(qdata, q.layout_cls, q.params_cls(**p_kwargs))
+
+
+def _pack_entry_into_slab(slab: torch.Tensor, raw: torch.Tensor, e: _SlabEntry) -> None:
+    if e.quant is None:
+        slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(raw.detach().cpu())
+        return
+    slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(raw._qdata.detach().cpu())
+    for tf in e.quant.tensor_fields:
+        src_t = getattr(raw._params, tf.field_name)
+        slab[tf.offset : tf.offset + tf.nbytes].view(tf.dtype).view(tf.shape).copy_(src_t.detach().cpu())
+
+
+def _get_parent_and_leaf(module: nn.Module, qualname: str) -> tuple[nn.Module, str]:
+    parts = qualname.split(".")
+    parent = module
+    for p in parts[:-1]:
+        parent = getattr(parent, p)
+    return parent, parts[-1]
 
 
 def _set_nested_tensor(
@@ -50,14 +122,10 @@ def _set_nested_tensor(
     new_tensor: torch.Tensor,
     is_param: bool,
 ) -> None:
-    parts = qualname.split(".")
-    parent = module
-    for p in parts[:-1]:
-        parent = getattr(parent, p)
-    leaf = parts[-1]
+    parent, leaf = _get_parent_and_leaf(module, qualname)
     if is_param:
         old = getattr(parent, leaf)
-        if isinstance(old, nn.Parameter):
+        if isinstance(old, nn.Parameter) and type(old.data) is torch.Tensor and type(new_tensor) is torch.Tensor:
             if old.requires_grad:
                 old.requires_grad_(False)
             old.data = new_tensor
@@ -90,6 +158,67 @@ def _compute_interleaved_resident_indices(n_layers: int, num_resident: int) -> s
     return indices
 
 
+def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int) -> Optional[tuple[_SlabEntry, int]]:
+    if type(raw) is torch.Tensor:
+        offset = (offset + 255) & ~255
+        nbytes = raw.numel() * raw.element_size()
+        return _SlabEntry(name, raw.shape, raw.dtype, offset, nbytes, is_param, quant=None), offset + nbytes
+
+    if _is_quantized_tensor(raw):
+        qdata = raw._qdata
+        offset = (offset + 255) & ~255
+        q_nbytes = qdata.numel() * qdata.element_size()
+        q_off = offset
+        offset += q_nbytes
+
+        scalar_fields: list[tuple[str, Any]] = []
+        tensor_fields: list[_QuantParamField] = []
+        params = raw._params
+        for f in dataclasses.fields(params):
+            val = getattr(params, f.name)
+            if isinstance(val, torch.Tensor):
+                if type(val) is not torch.Tensor:
+                    return None
+                offset = (offset + 255) & ~255
+                f_nbytes = val.numel() * val.element_size()
+                tensor_fields.append(_QuantParamField(f.name, val.shape, val.dtype, offset, f_nbytes))
+                offset += f_nbytes
+            else:
+                scalar_fields.append((f.name, val))
+
+        qmeta = _QuantMeta(
+            qt_cls=type(raw),
+            layout_cls=raw._layout_cls,
+            params_cls=type(params),
+            scalar_fields=tuple(scalar_fields),
+            tensor_fields=tuple(tensor_fields),
+        )
+        return _SlabEntry(name, qdata.shape, qdata.dtype, q_off, q_nbytes, is_param, quant=qmeta), offset
+
+    return None
+
+
+def _matches_entry(raw: torch.Tensor, e: _SlabEntry) -> bool:
+    if e.quant is None:
+        return type(raw) is torch.Tensor and raw.shape == e.shape and raw.dtype == e.dtype
+    if not _is_quantized_tensor(raw):
+        return False
+    q = e.quant
+    if type(raw) is not q.qt_cls or raw._layout_cls != q.layout_cls or type(raw._params) is not q.params_cls:
+        return False
+    if raw._qdata.shape != e.shape or raw._qdata.dtype != e.dtype:
+        return False
+    params = raw._params
+    for k, expected_v in q.scalar_fields:
+        if getattr(params, k, None) != expected_v:
+            return False
+    for tf in q.tensor_fields:
+        v = getattr(params, tf.field_name, None)
+        if type(v) is not torch.Tensor or v.shape != tf.shape or v.dtype != tf.dtype:
+            return False
+    return True
+
+
 def inspect_homogeneous_module_list(
     blocks: nn.ModuleList,
     min_blocks: int = 4,
@@ -98,8 +227,9 @@ def inspect_homogeneous_module_list(
     """Inspect whether `blocks` is a homogeneous DiT ModuleList suitable for slab streaming.
 
     Returns `(entries, slab_bytes, total_bytes)` if compatible, else `None`.
-    All parameters/buffers must be plain `torch.Tensor` (no quantized subclass wrappers)
-    with matching shapes and dtypes across blocks `0..N-1`.
+    Supports BOTH plain `torch.Tensor` weights (BF16/FP16/FP32) AND ComfyUI
+    `QuantizedTensor` weights (int8_convrot, fp8, mxfp8, nvfp4, w4a8, w4a4_convrot)
+    whose underlying `_qdata` and scale/metadata tensors match across blocks `0..N-1`.
     """
     n = len(blocks)
     if n < min_blocks:
@@ -108,21 +238,19 @@ def inspect_homogeneous_module_list(
     entries: list[_SlabEntry] = []
     offset = 0
     for name, p in blocks[0].named_parameters():
-        if type(p.data) is not torch.Tensor:
+        built = _build_entry(name, p.data, True, offset)
+        if built is None:
             return None
-        offset = (offset + 255) & ~255
-        nbytes = p.numel() * p.element_size()
-        entries.append(_SlabEntry(name, p.shape, p.dtype, offset, nbytes, True))
-        offset += nbytes
+        entry, offset = built
+        entries.append(entry)
     for name, b in blocks[0].named_buffers():
         if b is None:
             continue
-        if type(b) is not torch.Tensor:
+        built = _build_entry(name, b, False, offset)
+        if built is None:
             return None
-        offset = (offset + 255) & ~255
-        nbytes = b.numel() * b.element_size()
-        entries.append(_SlabEntry(name, b.shape, b.dtype, offset, nbytes, False))
-        offset += nbytes
+        entry, offset = built
+        entries.append(entry)
 
     if not entries:
         return None
@@ -134,18 +262,19 @@ def inspect_homogeneous_module_list(
         return None
 
     # Verify structural homogeneity across all N blocks
+    expected_n_params = sum(1 for e in entries if e.is_param)
     for i in range(1, n):
         blk = blocks[i]
         p_map = dict(blk.named_parameters())
         b_map = dict(blk.named_buffers())
-        if len(p_map) != sum(1 for e in entries if e.is_param):
+        if len(p_map) != expected_n_params:
             return None
         for e in entries:
             src = p_map.get(e.name) if e.is_param else b_map.get(e.name)
             if src is None:
                 return None
             raw = src.data if e.is_param else src
-            if type(raw) is not torch.Tensor or raw.shape != e.shape or raw.dtype != e.dtype:
+            if not _matches_entry(raw, e):
                 return None
 
     return entries, slab_bytes, total_bytes
@@ -206,7 +335,7 @@ class StrataRingModuleList(nn.Module):
         super().__init__()
         spec = inspect_homogeneous_module_list(orig_blocks, min_blocks=2, min_total_bytes=0)
         if spec is None:
-            raise TypeError("orig_blocks is not a homogeneous plain-tensor ModuleList")
+            raise TypeError("orig_blocks is not a homogeneous ModuleList")
         entries, slab_bytes, total_bytes = spec
 
         self._n_layers: int = len(orig_blocks)
@@ -217,6 +346,7 @@ class StrataRingModuleList(nn.Module):
         self.slab_bytes: int = slab_bytes
         self.total_bytes: int = total_bytes
         self.total_gb: float = total_bytes / 1e9
+        self.has_quantized_weights: bool = any(e.quant is not None for e in entries)
 
         # 1. Pack all N blocks into immutable 256-byte-aligned pinned host slabs
         t0 = time.perf_counter()
@@ -228,20 +358,20 @@ class StrataRingModuleList(nn.Module):
             slab = torch.empty(self.slab_bytes, dtype=torch.uint8, pin_memory=True)
             for e in self._entries:
                 src = p_map[e.name].data if e.is_param else b_map[e.name]
-                slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(
-                    src.detach().cpu()
-                )
+                _pack_entry_into_slab(slab, src, e)
             self._host_slabs.append(slab)
         self.pack_s: float = time.perf_counter() - t0
 
-        # 2. Keep lightweight template block shells (orig_blocks[0..1]) with empty
-        #    meta/dummy tensors until GPU arena is allocated on demand.
-        #    We also keep a clean CPU blueprint shell (orig_blocks[0]) so resident
-        #    blocks can be deep-copied cleanly without copying weights.
+        # 2. Keep lightweight template block shells (orig_blocks[0..1]) plus a clean
+        #    0-byte blueprint shell so resident blocks can be deep-copied with 0 bytes
+        #    of GPU allocation (and without cloning live QuantizedTensors).
+        import copy as _copy
+
         self._slot_templates: list[nn.Module] = [orig_blocks[0], orig_blocks[1]]
         for blk in self._slot_templates:
             for e in self._entries:
                 _set_nested_tensor(blk, e.name, torch.empty(0, dtype=e.dtype), is_param=e.is_param)
+        self._blueprint_shell: nn.Module = _copy.deepcopy(self._slot_templates[0])
 
         # Free all original unpinned block weights immediately (RAM stays at 1x model size)
         for i in range(self._n_layers - 1, -1, -1):
@@ -267,9 +397,11 @@ class StrataRingModuleList(nn.Module):
         self._initialized_events: bool = False
 
         # Active per-block GPU patch hooks: layer_idx -> list[(entry, patch_fn)]
-        # patch_fn(weight_view: torch.Tensor) -> None (mutates transient GPU slab view in-place)
+        # Plain tensors mutate transient GPU slab view in-place; QuantizedTensor entries
+        # attach transiently via ComfyUI's `weight_function` / `bias_function` hooks.
         self._active_patch_fingerprint: Any = None
         self._layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]]] = {}
+        self._quant_layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
         self._resident_patched_fingerprint: Any = None
 
         # Telemetry accumulators
@@ -301,7 +433,7 @@ class StrataRingModuleList(nn.Module):
         for i, slab in enumerate(self._host_slabs):
             p_idx = f"{prefix}{i}."
             for e in self._entries:
-                destination[p_idx + e.name] = slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape)
+                destination[p_idx + e.name] = _materialize_entry_view(slab, e)
 
     @property
     def num_resident_blocks(self) -> int:
@@ -322,17 +454,17 @@ class StrataRingModuleList(nn.Module):
     def _clone_shell_for_slab(self, slab: torch.Tensor) -> nn.Module:
         import copy
 
-        # Shallow-copy module hierarchy with tiny 1-byte dummy tensors, then rebind views
-        shell = copy.deepcopy(self._slot_templates[0])
+        # Deep-copy 0-byte blueprint shell (zero GPU memory allocation), then bind slab views
+        shell = copy.deepcopy(self._blueprint_shell)
         for e in self._entries:
-            view = slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape)
+            view = _materialize_entry_view(slab, e)
             _set_nested_tensor(shell, e.name, view, is_param=e.is_param)
         return shell
 
     def _bind_template(self, slot: int, slab: torch.Tensor) -> None:
         blk = self._slot_templates[slot]
         for e in self._entries:
-            view = slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape)
+            view = _materialize_entry_view(slab, e)
             _set_nested_tensor(blk, e.name, view, is_param=e.is_param)
 
     def ensure_gpu_ready(
@@ -476,6 +608,7 @@ class StrataRingModuleList(nn.Module):
         self.release_gpu()
         self._host_slabs = []
         self._layer_patch_fns.clear()
+        self._quant_layer_patch_fns.clear()
         self._active_patch_fingerprint = None
         gc.collect()
 
@@ -494,16 +627,31 @@ class StrataRingModuleList(nn.Module):
             return
 
         resolved: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]]] = {}
+        resolved_quant: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
         for idx, items in layer_patch_fns.items():
             resolved_items: list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]] = []
+            resolved_q_items: list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]] = []
             for param_name, fn in items:
                 entry = self._entry_by_name.get(param_name)
-                if entry is not None:
+                if entry is None:
+                    continue
+                if entry.quant is not None:
+                    def _make_qwrap(inner_fn: Callable[[torch.Tensor], None]) -> Callable[[torch.Tensor], torch.Tensor]:
+                        def _wrap(w: torch.Tensor) -> torch.Tensor:
+                            inner_fn(w)
+                            return w
+                        return _wrap
+
+                    resolved_q_items.append((entry, _make_qwrap(fn)))
+                else:
                     resolved_items.append((entry, fn))
             if resolved_items:
                 resolved[idx] = resolved_items
+            if resolved_q_items:
+                resolved_quant[idx] = resolved_q_items
 
         self._layer_patch_fns = resolved
+        self._quant_layer_patch_fns = resolved_quant
         self._active_patch_fingerprint = fingerprint
         # Invalidate any already-prefetched streamed slot so it gets freshly patched
         self._slot_loaded_idx = [-1] * len(self._slot_loaded_idx)
@@ -624,32 +772,52 @@ class StrataRingModuleList(nn.Module):
 
         return out
 
+    def _call_block_with_quant_patches(self, blk: nn.Module, idx: int, args: tuple, kwargs: dict) -> Any:
+        q_patches = self._quant_layer_patch_fns.get(idx)
+        if not q_patches:
+            return blk(*args, **kwargs)
+        restores: list[tuple[nn.Module, str, list]] = []
+        try:
+            for entry, wf in q_patches:
+                parent, leaf = _get_parent_and_leaf(blk, entry.name)
+                attr = "bias_function" if leaf == "bias" else "weight_function"
+                if hasattr(parent, attr):
+                    prev = getattr(parent, attr)
+                    restores.append((parent, attr, prev))
+                    setattr(parent, attr, [*prev, wf])
+            return blk(*args, **kwargs)
+        finally:
+            for parent, attr, prev in reversed(restores):
+                setattr(parent, attr, prev)
+
     def _exec_resident(self, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
+        blk = self._resident_blocks[idx]
         if self._enable_timing:
             cs = torch.cuda.Event(enable_timing=True)
             ce = torch.cuda.Event(enable_timing=True)
             cs.record(compute_stream)
-            out = self._resident_blocks[idx](*args, **kwargs)
+            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
             ce.record(compute_stream)
             self._comp_events.append((cs, ce))
             return out
-        return self._resident_blocks[idx](*args, **kwargs)
+        return self._call_block_with_quant_patches(blk, idx, args, kwargs)
 
     def _exec_streamed(self, slot: int, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
         # Apply transient GPU-slot LoRA patches right before block forward (if any)
         if self._layer_patch_fns:
             self._apply_slot_patches(slot, idx)
+        blk = self._slot_templates[slot]
         if self._enable_timing:
             cs = torch.cuda.Event(enable_timing=True)
             ce = torch.cuda.Event(enable_timing=True)
             cs.record(compute_stream)
-            out = self._slot_templates[slot](*args, **kwargs)
+            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
             ce.record(compute_stream)
             self._comp_events.append((cs, ce))
         else:
-            out = self._slot_templates[slot](*args, **kwargs)
+            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
         self._comp_done[slot].record(compute_stream)
         return out
 

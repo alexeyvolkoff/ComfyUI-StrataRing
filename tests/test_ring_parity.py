@@ -198,9 +198,132 @@ def test_minimax_h3_ltx2_prefetch_queue_pattern():
     print("PASS: test_minimax_h3_ltx2_prefetch_queue_pattern (0 premature DMA, exact 0.0 diff)")
 
 
+def test_quantized_tensor_int8_convrot_parity_and_lora():
+    """Verify QuantizedTensor (int8_convrot / fp8 / nvfp4) zero-copy slab packing, streaming, and weight_function LoRA."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeInt8Params:
+        scale: torch.Tensor
+        orig_dtype: torch.dtype
+        orig_shape: tuple[int, ...]
+        convrot: bool = True
+        convrot_groupsize: int = 256
+
+    class _FakeQuantizedTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, qdata: torch.Tensor, layout_cls: str, params: _FakeInt8Params):
+            return torch.Tensor._make_wrapper_subclass(
+                cls, params.orig_shape, device=qdata.device, dtype=params.orig_dtype, requires_grad=False
+            )
+
+        def __init__(self, qdata: torch.Tensor, layout_cls: str, params: _FakeInt8Params):
+            self._qdata = qdata
+            self._layout_cls = layout_cls
+            self._params = params
+
+        def dequantize(self) -> torch.Tensor:
+            return self._qdata.to(self._params.orig_dtype) * self._params.scale.to(self._params.orig_dtype)
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.detach.default:
+                t = args[0]
+                return cls(t._qdata, t._layout_cls, t._params)
+            raise NotImplementedError(func)
+
+    class _QuantLinear(nn.Module):
+        def __init__(self, in_f: int, out_f: int):
+            super().__init__()
+            q = torch.randint(-100, 100, (out_f, in_f), dtype=torch.int8)
+            s = (torch.rand(out_f, 1, dtype=torch.float32) * 0.02 + 0.001)
+            params = _FakeInt8Params(scale=s, orig_dtype=torch.bfloat16, orig_shape=(out_f, in_f))
+            self.weight = nn.Parameter(_FakeQuantizedTensor(q, "TensorWiseINT8Layout", params), requires_grad=False)
+            self.weight_function: list = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            w = self.weight.dequantize()
+            for fn in self.weight_function:
+                w = fn(w)
+            return torch.nn.functional.linear(x, w)
+
+    class _QuantBlock(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.norm = nn.LayerNorm(dim, dtype=torch.bfloat16)
+            self.fc1 = _QuantLinear(dim, dim * 2)
+            self.fc2 = _QuantLinear(dim * 2, dim)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.fc2(torch.nn.functional.silu(self.fc1(self.norm(x))))
+
+    torch.manual_seed(123)
+    n_layers, dim = 5, 128
+    ref_blocks = nn.ModuleList([_QuantBlock(dim) for _ in range(n_layers)])
+    x = torch.randn(2, 16, dim, device="cuda", dtype=torch.bfloat16)
+
+    # Compute GPU reference without LoRA
+    with torch.inference_mode():
+        y_ref = x
+        for _ in range(2):
+            for blk in ref_blocks:
+                # Move block tensors manually to GPU for ref
+                blk_gpu = _QuantBlock(dim)
+                blk_gpu.norm.weight.data.copy_(blk.norm.weight.data)
+                blk_gpu.norm.bias.data.copy_(blk.norm.bias.data)
+                blk_gpu.norm.to("cuda")
+                for attr in ("fc1", "fc2"):
+                    src_w = getattr(blk, attr).weight.data
+                    p = _FakeInt8Params(
+                        scale=src_w._params.scale.cuda(),
+                        orig_dtype=torch.bfloat16,
+                        orig_shape=src_w._params.orig_shape,
+                    )
+                    getattr(blk_gpu, attr).weight = nn.Parameter(
+                        _FakeQuantizedTensor(src_w._qdata.cuda(), "TensorWiseINT8Layout", p),
+                        requires_grad=False,
+                    )
+                y_ref = blk_gpu(y_ref)
+
+    ring = StrataRingModuleList(ref_blocks, device="cuda", enable_timing=True)
+    assert ring.has_quantized_weights is True
+    for num_res in (0, 2, n_layers):
+        cache_gb = 0.0 if num_res == 0 else (num_res * ring.slab_bytes + 4096) / (1024 ** 3)
+        ring.ensure_gpu_ready(cache_vram_gb=cache_gb)
+        with torch.inference_mode():
+            h = x
+            for _ in range(2):
+                for blk in ring:
+                    h = blk(h)
+        diff = (h - y_ref).abs().max().item()
+        assert diff == 0.0, f"QuantizedTensor parity mismatch (res={num_res}): {diff}"
+
+    # Verify LoRA weight_function hook runs and cleanly unbinds back to bit-exact base
+    delta = torch.full((dim * 2, dim), 0.005, device="cuda", dtype=torch.bfloat16)
+    ring.ensure_gpu_ready(cache_vram_gb=0.0)
+    ring.set_layer_patches("q_lora", {0: [("fc1.weight", lambda w: w.add_(delta))]})
+    with torch.inference_mode():
+        h_lora = x
+        for _ in range(2):
+            for blk in ring:
+                h_lora = blk(h_lora)
+    assert (h_lora - y_ref).abs().max().item() > 0.0, "Quantized LoRA hook had no effect!"
+
+    ring.set_layer_patches("q_clean", {})
+    with torch.inference_mode():
+        h_restored = x
+        for _ in range(2):
+            for blk in ring:
+                h_restored = blk(h_restored)
+    assert (h_restored - y_ref).abs().max().item() == 0.0, "Quantized unpatch did not restore exact base!"
+    ring.release_all()
+    print("PASS: test_quantized_tensor_int8_convrot_parity_and_lora (exact 0.0 diff + LoRA weight_function)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
     test_immutable_base_and_lora_switching()
     test_minimax_h3_ltx2_prefetch_queue_pattern()
+    test_quantized_tensor_int8_convrot_parity_and_lora()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

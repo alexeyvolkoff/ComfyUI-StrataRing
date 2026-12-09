@@ -62,8 +62,9 @@ def _discover_or_attach_rings(
             ring = StrataRingModuleList(obj, device=device, enable_timing=True)
             setattr(dm, attr, ring)
             rings[attr] = ring
+            q_tag = " [quantized]" if ring.has_quantized_weights else ""
             print(
-                f"[StrataRing] Packed {type(dm).__name__}.{attr}: "
+                f"[StrataRing] Packed {type(dm).__name__}.{attr}{q_tag}: "
                 f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB pinned RAM "
                 f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM, packed in {ring.pack_s:.2f}s)",
                 flush=True,
@@ -71,9 +72,7 @@ def _discover_or_attach_rings(
 
     if not rings:
         raise RuntimeError(
-            f"[StrataRing] No compatible homogeneous plain-tensor DiT ModuleList found on "
-            f"{type(dm).__name__}. (Quantized FP4/GGUF/BnB wrappers are not streamed — use "
-            f"StrataRing with full-precision BF16/FP16 weights!)"
+            f"[StrataRing] No compatible homogeneous DiT ModuleList found on {type(dm).__name__}."
         )
 
     _DM_RING_CACHE[dm] = rings
@@ -209,9 +208,10 @@ def _compile_layer_patch_fns(
 
         # Compile each patch in the chain: zero-alloc Tensor Core `addmm_` for standard LoRAs,
         # universal `comfy.lora.calculate_weight` fallback for exotic adapters (DoRA/LoHa/LoKr/diff).
+        target_dtype = entry.quant.orig_dtype if entry.quant is not None else entry.dtype
         ops: list[Callable[[torch.Tensor], None]] = []
         for p in patch_list:
-            fast_op = _try_build_fast_lora_op(p, device, entry.dtype)
+            fast_op = _try_build_fast_lora_op(p, device, target_dtype)
             if fast_op is not None:
                 ops.append(fast_op)
             else:
@@ -330,7 +330,7 @@ class StrataRingOffload:
     FUNCTION = "apply"
     CATEGORY = "model_patches/memory"
     DESCRIPTION = (
-        "Streams full-precision BF16/FP16 DiT weights (Krea 2, Z-Image, Flux, Wan, Qwen-Image) "
+        "Streams large DiT weights (BF16/FP16 and ComfyUI QuantizedTensor int8_convrot/fp8/nvfp4) "
         "through a zero-allocation 2-slot contiguous pinned ring buffer with cross-step PCIe lookahead. "
         "Place AFTER LoraLoader nodes and right before KSampler."
     )

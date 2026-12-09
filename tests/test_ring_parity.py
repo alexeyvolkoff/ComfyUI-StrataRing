@@ -353,6 +353,51 @@ def test_streamed_large_lora_zero_vram_parity() -> None:
     print("PASS: test_streamed_large_lora_zero_vram_parity (0 B resident VRAM, exact 0.0 diff)")
 
 
+def test_plain_fp8_lora_matches_comfy_patch_weight() -> None:
+    """Plain float8 weights get LoRA math in ComfyUI's LoRA compute dtype plus its per-key seeded
+    stochastic rounding, i.e. the same result `ModelPatcher.patch_weight_to_device` produces."""
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(REPO_ROOT.parent.parent))  # ComfyUI root when run from custom_nodes/
+    import comfy.float
+    import comfy.lora
+    import comfy.model_management
+    import comfy.utils
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    nodes_mod = import_module("ComfyUI-StrataRing.nodes")
+    torch.manual_seed(2024)
+    device = torch.device("cuda")
+    key = "diffusion_model.blocks.0.fc1.weight"
+    compute_dtype = comfy.model_management.lora_compute_dtype(device)
+
+    for fp8 in (torch.float8_e4m3fn, torch.float8_e5m2):
+        w_base = (torch.randn(512, 256, device=device) * 0.05).to(fp8)
+        up = torch.randn(512, 16, dtype=torch.bfloat16) * 0.05
+        down = torch.randn(16, 256, dtype=torch.bfloat16) * 0.05
+        patch_item = (0.8, LoRAAdapter(set(), (up, down, 16.0, None, None, None)), 1.0, None, None)
+
+        ring = SimpleNamespace(_entry_by_name={"fc1.weight": SimpleNamespace(quant=None, dtype=fp8)})
+        compiled = nodes_mod._compile_layer_patch_fns("blocks", ring, {key: [patch_item]}, device)
+        [(param_name, fn)] = compiled[0]
+        assert param_name == "fc1.weight"
+
+        w = w_base.clone()
+        with torch.inference_mode():
+            fn(w)
+            ref = comfy.lora.calculate_weight([patch_item], w_base.to(compute_dtype), key)
+            ref = comfy.float.stochastic_rounding(ref, fp8, seed=comfy.utils.string_to_seed(key))
+
+        assert w.dtype == fp8
+        changed = (w.float() != w_base.float()).float().mean().item()
+        assert changed > 0.3, f"LoRA barely touched the fp8 weight ({fp8}): {changed:.3f} of elements changed"
+        # addmm_ rounds once, calculate_weight rounds the delta and the sum separately, so a few
+        # elements may land on the neighbouring fp8 value under the same random draw.
+        mismatch = (w.float() != ref.float()).float().mean().item()
+        assert mismatch < 0.01, f"fp8 LoRA result diverges from ComfyUI ({fp8}): {mismatch:.4f} mismatched"
+    print("PASS: test_plain_fp8_lora_matches_comfy_patch_weight (e4m3fn + e5m2)")
+
+
 def test_aimdo_c_pointer_not_duplicated() -> None:
     """Verify DynamicVRAM/aimdo transient handles (_v, _pin_state) are stripped before deepcopy (no double-free)."""
     freed_ptrs: set[int] = set()
@@ -401,5 +446,6 @@ if __name__ == "__main__":
     test_minimax_h3_ltx2_prefetch_queue_pattern()
     test_quantized_tensor_int8_convrot_parity_and_lora()
     test_streamed_large_lora_zero_vram_parity()
+    test_plain_fp8_lora_matches_comfy_patch_weight()
     test_aimdo_c_pointer_not_duplicated()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

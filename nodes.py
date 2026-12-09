@@ -65,12 +65,11 @@ def _discover_or_attach_rings(
             q_tag = " [quantized]" if ring.has_quantized_weights else ""
             dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
             align_tag = ", 4KB-aligned" if ring.is_page_aligned else ""
-            print(
+            logger.info(
                 f"[StrataRing] Packed {type(dm).__name__}.{attr}{q_tag}: "
                 f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB pinned RAM "
                 f"[{dma_tag}{align_tag}] "
                 f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM, packed in {ring.pack_s:.2f}s)",
-                flush=True,
             )
 
     if not rings:
@@ -251,10 +250,9 @@ def _compile_layer_patch_fns(
     patch_bytes = _estimate_patch_bytes(raw_patches, prefix)
     stream_from_cpu = patch_bytes > int(max_gpu_lora_mb * 1024 * 1024)
     if stream_from_cpu:
-        print(
+        logger.info(
             f"[StrataRing] Streaming large LoRA per-layer from pinned RAM "
             f"({patch_bytes / (1024 ** 2):.0f} MB > {max_gpu_lora_mb:.0f} MB threshold -> 0 MB resident LoRA VRAM)",
-            flush=True,
         )
 
     compiled: dict[int, list[tuple[str, Callable[[torch.Tensor], None]]]] = {}
@@ -395,10 +393,9 @@ def _install_long_context_activation_savers(dm: nn.Module, chunk_size: int = 163
     h3_model.MLP.forward = _chunked_mlp_forward
     h3_model.Attention.forward = _lowmem_attn_forward
     h3_model._strata_long_ctx_installed = True
-    print(
+    logger.info(
         f"[StrataRing] Enabled bit-exact long-context activation savers for MiniMaxH3Model "
         f"(chunked SwiGLU MLP + early QKV free when seq_len > {chunk_size})",
-        flush=True,
     )
 
 
@@ -423,10 +420,9 @@ def _install_post_text_refiner_offload(dm: nn.Module, patcher_ref: "weakref.Refe
                 freed = patcher.partially_unload(patcher.offload_device, 2 * (1024 ** 3))
                 if freed and freed > 0:
                     torch.cuda.empty_cache()
-                    print(
+                    logger.info(
                         f"[StrataRing] Released auxiliary pre-loop weights ({freed / (1024 ** 2):.0f} MB VRAM) "
                         f"after preprocess_text_embeds",
-                        flush=True,
                     )
             except Exception:
                 pass
@@ -591,10 +587,9 @@ class StrataRingOffload:
                 _VIDEO_MODEL_HINTS = ("minimax", "wan", "ltx", "hunyuanvideo", "cogvideo", "cosmos")
                 if any(h in dm_name_l for h in _VIDEO_MODEL_HINTS) and effective_headroom_gb < 8.0:
                     if not state.get("logged_video_headroom"):
-                        print(
+                        logger.info(
                             f"[StrataRing] Video model detected ({type(dm).__name__}): raising auto_hybrid "
                             f"headroom floor from {effective_headroom_gb:.1f} GB to 8.0 GB for video activations",
-                            flush=True,
                         )
                         state["logged_video_headroom"] = True
                     effective_headroom_gb = 8.0
@@ -637,14 +632,13 @@ class StrataRingOffload:
                 for attr, ring in rings.items():
                     if ring._step_count > 0:
                         st = ring.get_stats(wall_s)
-                        print(
+                        logger.info(
                             f"[StrataRing] {type(dm).__name__}.{attr}: "
                             f"{st['steps_executed']} steps in {wall_s:.2f}s | "
                             f"resident={st['resident_blocks']}/{st['num_layers']} | "
                             f"ring_VRAM={st.get('ring_vram_mb', 0):.0f} MB | "
                             f"DMA={st.get('avg_dma_ms', 0):.1f}ms vs compute={st.get('avg_compute_ms', 0):.1f}ms | "
                             f"hidden={st.get('hidden_dma_pct', 100.0):.1f}%",
-                            flush=True,
                         )
             state["t_start"] = 0.0
             if free_vram_after_sampling:

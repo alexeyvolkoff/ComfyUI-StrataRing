@@ -41,10 +41,15 @@ Head-to-head on **Krea 2 Turbo BF16 (26.28 GB) + 224-key Kate LoRA (0.8)** in is
 | **`ComfyUI-StrataRing` (Pure Ring)** | **Full BF16 (26.28 GB)** | **21.38 s / 20.80 s** | **3.83 GB** | **94.6%** | **1.69× faster than stock, faster than NVFP4, 0.003 s LoRA swap** |
 
 ### Additional Live ComfyUI Verification
+- **MiniMax H3 Video + Stereo Audio BF16 (`minimax_h3_fl2va_pruned_bf16`, `40.2 GB` + `1.82 GB` 4-step BF16 Turbo LoRA) on RTX 5070 12 GB:**
+  - `640×800`, 73 frames (`3.04 s` @ 24 fps + 32 kHz stereo AAC audio), 4 steps (`pure_ring_min_vram`): **`45.55 s` sampling (`11.35 s/step`)**, **`1477 MB` ring VRAM (`6.43 GB` peak total VRAM)**, **`91.7%` PCIe DMA hidden** (`78.5 ms` DMA vs `221.2 ms` compute), `+16.14 s` Video+Audio VAE decode.
+  - ![MiniMax H3 BF16 (40.2 GB) Video+Audio on RTX 5070 12 GB — 4-frame strip](assets/minimax_h3_bf16_kate_640x800_73f_strip.png)
+- **Native `QuantizedTensor` streaming (`int8_convrot`, `fp8`, `mxfp8`, `nvfp4`, `w4a8`) on RTX 5070 12 GB:**
+  - Live ComfyUI 8-step `1024×1024` on a `13.5 GB` INT8 (`TensorWiseINT8Layout`) model: **`10.24 s`** (`829 MB` ring VRAM, `2.66 GB` peak VRAM, native INT8 Tensor Core kernel) and **`17.04 s`** with a 224-key LoRA (`3.04 GB` peak VRAM, **98.8% DMA hidden**, `0.00 s` repack).
 - **Live `comfyui.service` E2E (`DynamicVRAM` enabled, `1024×1280`, Krea 2 BF16 + Kate LoRA `0.8`, including VAE decode):**
   - Warm prompt end-to-end: **`21.70 s`** (`21.00 s` sampling, `ring_VRAM = 1656 MB`, **92.9% DMA hidden**).
 - **Z-Image-Turbo BF16 (`12.31 GB`, `1536×1536`):** `~11.6 s`, `~2.0 GB` peak VRAM, **99.5% DMA hidden**.
-- **Bit-exact parity:** `max_abs_diff = 0.000000` (Base BF16 vs restored Base BF16 after attaching & removing 224-key LoRA).
+- **Bit-exact parity:** `max_abs_diff = 0.000000` (Base BF16 vs restored Base BF16 after attaching & removing 224-key LoRA; verified across plain BF16, lazy `list(self.blocks)` prefetch-queue models, and `QuantizedTensor`).
 - **Verified hardware DMA:** `cudaPointerGetAttributes` confirms `type=1 (cudaMemoryTypeHost / PINNED_DMA)`, 4 KB page-aligned slabs (`data_ptr() % 4096 == 0`), `0.23 ms` CPU launch overhead for an `828 MB` async copy (`89.3 ms` GPU Copy Engine transfer at `9.72 GB/s`).
 
 ---
@@ -80,14 +85,16 @@ Insert **`StrataRing Offload (Zero-Stall BF16)`** (`model_patches/memory`) **aft
 
 ### Supported Model Families
 
-Automatically discovers any homogeneous plain-tensor BF16/FP16 DiT `ModuleList`:
-- **Krea 2 / Krea 2 Turbo** (`blocks`)
-- **Z-Image / Lumina 2** (`layers`)
+Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16/FP32 tensors** OR **ComfyUI `QuantizedTensor` containers** (`int8_convrot`, `fp8`, `mxfp8`, `nvfp4`, `w4a8`, `w4a4_convrot`), including models that use ComfyUI's `make_prefetch_queue(list(self.blocks))` pattern:
+- **MiniMax H3 Video + Audio** (`blocks`) — verified live E2E on `40.2 GB` BF16
+- **Krea 2 / Krea 2 Turbo** (`blocks`) — verified live E2E on `26.28 GB` BF16, `13.5 GB` INT8, and `7.67 GB` NVFP4
+- **Z-Image / Lumina 2** (`layers`) — verified live E2E on `12.31 GB` BF16
+- **LTX-2** (`transformer_blocks`, lazy prefetch-queue compatible)
 - **Flux / Chroma / HunyuanVideo** (`double_blocks` + `single_blocks`)
 - **Wan 2.1 / Wan 2.2 / Anima / Cosmos / CogVideoX** (`blocks`)
 - **Qwen-Image** (`transformer_blocks`)
 
-*(Note: StrataRing is designed for full-precision BF16/FP16 checkpoints. Quantized FP4/GGUF/BnB wrappers are intentionally skipped.)*
+*(Note: Blocks are freed incrementally during slab packing to keep peak host RAM close to ~1× model size. External GGUF/bitsandbytes custom wrappers outside ComfyUI's `QuantizedTensor` are skipped.)*
 
 ---
 

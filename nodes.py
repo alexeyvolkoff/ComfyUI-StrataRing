@@ -488,7 +488,7 @@ class StrataRingOffload:
                 "vram_headroom_gb": (
                     "FLOAT",
                     {
-                        "default": 2.5,
+                        "default": 3.5,
                         "min": 1.0,
                         "max": 16.0,
                         "step": 0.5,
@@ -530,7 +530,7 @@ class StrataRingOffload:
         model: Any,
         vram_cache_mode: str = "auto_hybrid",
         manual_cache_gb: float = 0.0,
-        vram_headroom_gb: float = 2.5,
+        vram_headroom_gb: float = 3.5,
         free_vram_after_sampling: bool = True,
         log_stats: bool = True,
     ) -> tuple[Any]:
@@ -599,7 +599,7 @@ class StrataRingOffload:
                     enable_timing=bool(log_stats),
                 )
                 if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
-                    max_lora_mb = 128.0 if vram_cache_mode == "pure_ring_min_vram" else 256.0
+                    max_lora_mb = 512.0
                     compiled = (
                         _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
                         if saved_patches

@@ -7,7 +7,7 @@ Drop a single node (`StrataRing Offload`) right before `KSampler` to replace per
 *Inspired by [Strata](https://github.com/Niko1221/Strata) — applying tiered memory streaming and async lookahead to full-precision Diffusion Transformers in ComfyUI.*
 
 ![Krea 2 + Kate (0.8) — 1024×1280: NVFP4 (Left) vs Original 26.28 GB BF16 via Strata Ring-Buffer (Right)](assets/krea2_kate_1024x1280_nvfp4_vs_bf16.png)
-*Krea 2 Turbo + Kate LoRA (0.8), `1024×1280`, identical prompt, seed (`77`), CLIP (`Qwen3-VL-4B`), sampler (`euler / simple`, 8 steps), and VAE, with unscaled `376×376` 1:1 native pixel crops. Left: 4-bit NVFP4 (`7.67 GB`, `21.93 s`, `8.05 GB` VRAM). Right: Original full-precision BF16 (`26.28 GB`) via StrataRing (`21.09 s`, `3.63 GB` peak VRAM, **93.0% DMA hidden**).*
+*Krea 2 Turbo + Kate LoRA (0.8), `1024×1280`, identical prompt, seed (`77`), CLIP (`Qwen3-VL-4B`), sampler (`euler / simple`, 8 steps), and VAE, with unscaled `376×376` 1:1 native pixel crops. Left: 4-bit NVFP4 (`7.67 GB`, `12.54 s` warm on clean 12 GB GPU). Right: Original full-precision BF16 (`26.28 GB`) via StrataRing (`21.14 s` warm, `3.05 GB` peak VRAM, **96.7% DMA hidden**, vs `30.33 s` / `10.71 GB` on stock `--async-offload 2`).*
 
 ---
 
@@ -28,17 +28,31 @@ Nothing magical here — **StrataRing** applies classic GPU systems engineering 
 
 ---
 
-## Measured Results (RTX 5070 12 GB, PCIe ~9.7 GB/s H2D, 8 steps, `1024×1280`)
+## Measured Results (Clean 12 GB RTX 5070, 0 MB background models)
 
-Head-to-head on **Krea 2 Turbo BF16 (26.28 GB) + 224-key Kate LoRA (0.8)** in isolated ComfyUI runs (with ~5.3 GB VRAM occupied by background desktop/Ollama):
+**Hardware & disclosure:** Tested on an **RTX 5070 12 GB** attached via a **Beelink mini-PC eGPU dock (PCIe x8 link, ~9.7 GB/s sustained pinned H2D)**, `96 GB` system RAM, Ubuntu 24.04, PyTorch 2.13 + CUDA 13.0, ComfyUI `DynamicVRAM (comfy-aimdo)` enabled unless noted. On a standard desktop PCIe 4.0/5.0 x16 slot (25–50+ GB/s), DMA transfer latency is 3–5× shorter.
 
-| Contender | Precision | Cold / Warm Sampling | Peak VRAM | PCIe DMA Hidden | Notes |
-|---|---|---:|---:|---:|---|
-| **Stock ComfyUI (`--async-offload 2`)** | Full BF16 (26.28 GB) | 37.20 s / 35.06 s | 5.12 GB | — | Per-tensor offload + FP32 `LowVramPatch` |
-| **Stock ComfyUI (`DynamicVRAM / aimdo`)** | Full BF16 (26.28 GB) | *crashes* | — | — | `krea2 self.first`: BFloat16 vs Float mismatch |
-| **`ComfyUI-JITBlockSwap` (`BlockSwapKrea2`)** | Full BF16 (26.28 GB) | *crashes / sync* | — | 0% (sync) | `non_blocking=False` + `cuda.synchronize()` per block; hit `cudaErrorInvalidValue` in `partially_load` |
-| **4-bit NVFP4 Quant (no offload)** | 4-bit (7.67 GB) | 21.93 s | 8.05 GB | — | Visible quantization artifacts on faces/LoRA |
-| **`ComfyUI-StrataRing` (Pure Ring)** | **Full BF16 (26.28 GB)** | **21.38 s / 20.80 s** | **3.83 GB** | **94.6%** | **1.69× faster than stock, faster than NVFP4, 0.003 s LoRA swap** |
+### 1. Krea 2 Turbo (`1024×1280`, 8 steps, `euler / simple`, clean `10.91 GB` free VRAM)
+
+| Contender | Precision | LoRA | Cold / Warm Sampling | Peak VRAM (PyTorch alloc / res) | PCIe DMA Hidden | Notes |
+|---|---|---|---:|---:|---:|---|
+| **Stock ComfyUI (`DynamicVRAM / aimdo`)** | 4-bit NVFP4 (`7.67 GB`) | None | 15.18 s / **12.71 s** | ~7.7 GB* (aimdo VBAR) | — | Native Blackwell FP4 fast-path (fastest raw speed, 4-bit quant quality) |
+| **Stock ComfyUI (`DynamicVRAM / aimdo`)** | 4-bit NVFP4 (`7.67 GB`) | Kate (`0.8`) | 16.65 s / **12.54 s** | ~7.9 GB* (aimdo VBAR) | — | Native FP4 fast-path on clean 12 GB GPU |
+| **Stock ComfyUI (`--async-offload 2`)** | Full BF16 (`26.28 GB`) | None | 26.95 s / **24.39 s** | 10.20 / 10.65 GB | — | Per-tensor offload |
+| **Stock ComfyUI (`--async-offload 2`)** | Full BF16 (`26.28 GB`) | Kate (`0.8`) | 33.26 s / **30.33 s** | 10.19 / 10.71 GB | — | Per-tensor offload + FP32 `LowVramPatch` |
+| **`ComfyUI-StrataRing` (`pure_ring_min_vram`)** | **Full BF16 (`26.28 GB`)** | None | 21.95 s / **20.18 s** | **2.30 / 2.75 GB** | **97.1%** | **1.21× faster than stock BF16 offload at ~1/4 VRAM** |
+| **`ComfyUI-StrataRing` (`pure_ring_min_vram`)** | **Full BF16 (`26.28 GB`)** | Kate (`0.8`) | 22.88 s / **21.14 s** | **2.50 / 3.05 GB** | **96.7%** | **1.43× faster than stock BF16 offload at ~1/3.5 VRAM, 0.003 s LoRA swap** |
+| **`ComfyUI-StrataRing` (`auto_hybrid`, 4 GB headroom)** | **Full BF16 (`26.28 GB`)** | Kate (`0.8`) | 23.82 s / **21.61 s** | 7.35 / 7.90 GB | **98.5%** | `20.54 s` inner loop (`+1.0 s` slab re-alloc when `free_vram_after_sampling=True`) |
+
+*\*Note: Under ComfyUI `DynamicVRAM (aimdo)`, model weights reside in aimdo's VBAR outside PyTorch's `max_memory_allocated()`. Note also that native 4-bit NVFP4 is naturally faster than BF16 (~12.5 s vs ~20.2 s) when the entire FP4 model fits cleanly in VRAM — StrataRing's goal is running full unquantized BF16 (or huge 40 GB video models) at near-native BF16 compute speed and minimal VRAM (`2.75–3.05 GB`), not beating native Blackwell FP4 Tensor Core throughput.*
+
+### 2. Z-Image-Turbo BF16 (`12.31 GB`, `1024×1024`, 8 steps, NO LoRA) vs Working Stock `DynamicVRAM`
+
+| Contender | Cold / Warm Wall (`comfy.sample`) | Inner 8-Step Loop | Peak VRAM (PyTorch) | DMA Hidden |
+|---|---:|---:|---:|---:|
+| **Stock ComfyUI (`DynamicVRAM / aimdo`)** | 11.75 s / **7.84 s** | — | ~10 GB* (aimdo VBAR) | — |
+| **`ComfyUI-StrataRing` (`auto_hybrid`, 4 GB headroom)** | 10.57 s / **9.05 s** | **6.49 s** (`+2.5 s` slab re-alloc if `free_vram_after_sampling=True`) | 7.27 / 7.58 GB | **100.0%** |
+| **`ComfyUI-StrataRing` (`pure_ring_min_vram`)** | 10.34 s / **9.69 s** | **8.39 s** | **1.19 / 1.50 GB** | **81.5%** |
 
 ### Additional Live ComfyUI Verification
 - **MiniMax H3 Video + Stereo Audio BF16 (`minimax_h3_fl2va_pruned_bf16`, `40.2 GB` + `1.82 GB` 4-step BF16 Turbo LoRA) on RTX 5070 12 GB (`pure_ring_min_vram`):**

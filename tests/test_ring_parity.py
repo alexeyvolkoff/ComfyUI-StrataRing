@@ -378,6 +378,8 @@ def test_aimdo_c_pointer_not_duplicated() -> None:
 
     ring = StrataRingModuleList(blocks, device="cuda", enable_timing=False)
     assert ring.is_pinned_dma is True
+    assert list(ring.modules()) == [ring], f"Blueprint shell leaked into _modules: {list(ring._modules.keys())}"
+    assert list(ring.parameters()) == [], "Parameters leaked into ring.parameters()!"
     assert not hasattr(ring._slot_templates[0].fc1, "_v")
     assert not hasattr(ring._blueprint_shell.fc1, "_v")
     assert not hasattr(ring._blueprint_shell.fc1, "_pin_state")

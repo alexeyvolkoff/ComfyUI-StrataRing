@@ -425,9 +425,10 @@ class StrataRingModuleList(nn.Module):
                 if hasattr(sub, "comfy_cast_weights"):
                     sub.comfy_cast_weights = True
 
-        # Keep a clean 0-byte blueprint shell so resident blocks can be deep-copied
-        # with 0 bytes of GPU allocation (and without cloning live QuantizedTensors or aimdo C ptrs).
-        self._blueprint_shell: nn.Module = _copy.deepcopy(self._slot_templates[0])
+        # Keep a clean 0-byte blueprint shell OUTSIDE PyTorch's `_modules` registry (via
+        # `object.__setattr__`) so host frameworks like ComfyUI DynamicVRAM/aimdo NEVER walk
+        # into it or attach `_v` / `_pin_state` HostBuffer C pointers that deepcopy would duplicate!
+        object.__setattr__(self, "_blueprint_shell", _copy.deepcopy(self._slot_templates[0]))
 
         # Detach empty original shells from orig_blocks
         for i in range(self._n_layers - 1, -1, -1):

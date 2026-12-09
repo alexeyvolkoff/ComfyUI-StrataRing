@@ -353,6 +353,45 @@ def test_streamed_large_lora_zero_vram_parity() -> None:
     print("PASS: test_streamed_large_lora_zero_vram_parity (0 B resident VRAM, exact 0.0 diff)")
 
 
+def test_aimdo_c_pointer_not_duplicated() -> None:
+    """Verify DynamicVRAM/aimdo transient handles (_v, _pin_state) are stripped before deepcopy (no double-free)."""
+    freed_ptrs: set[int] = set()
+    double_frees: list[int] = []
+
+    class _FakeAimdoVBAR:
+        def __init__(self, ptr: int):
+            self._ptr = ptr
+
+        def __del__(self):
+            ptr = getattr(self, "_ptr", 0)
+            if ptr:
+                if ptr in freed_ptrs:
+                    double_frees.append(ptr)
+                freed_ptrs.add(ptr)
+                self._ptr = 0
+
+    blocks = nn.ModuleList([_ToyBlock(64).to(torch.bfloat16) for _ in range(4)])
+    for i, blk in enumerate(blocks):
+        blk.fc1._v = (_FakeAimdoVBAR(1000 + i), 0, 1024)
+        blk.fc1._pin_state = {"fake": _FakeAimdoVBAR(2000 + i)}
+        blk.fc1.comfy_cast_weights = False
+
+    ring = StrataRingModuleList(blocks, device="cuda", enable_timing=False)
+    assert ring.is_pinned_dma is True
+    assert not hasattr(ring._slot_templates[0].fc1, "_v")
+    assert not hasattr(ring._blueprint_shell.fc1, "_v")
+    assert not hasattr(ring._blueprint_shell.fc1, "_pin_state")
+    assert ring._slot_templates[0].fc1.comfy_cast_weights is True
+    assert ring._blueprint_shell.fc1.comfy_cast_weights is True
+
+    ring.release_all()
+    del ring, blocks
+    import gc
+    gc.collect()
+    assert not double_frees, f"Detected double-free of aimdo C pointers: {double_frees}"
+    print("PASS: test_aimdo_c_pointer_not_duplicated (0 double-frees, comfy_cast_weights=True, PINNED_DMA verified)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -360,4 +399,5 @@ if __name__ == "__main__":
     test_minimax_h3_ltx2_prefetch_queue_pattern()
     test_quantized_tensor_int8_convrot_parity_and_lora()
     test_streamed_large_lora_zero_vram_parity()
+    test_aimdo_c_pointer_not_duplicated()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

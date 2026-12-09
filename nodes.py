@@ -63,9 +63,12 @@ def _discover_or_attach_rings(
             setattr(dm, attr, ring)
             rings[attr] = ring
             q_tag = " [quantized]" if ring.has_quantized_weights else ""
+            dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
+            align_tag = ", 4KB-aligned" if ring.is_page_aligned else ""
             print(
                 f"[StrataRing] Packed {type(dm).__name__}.{attr}{q_tag}: "
                 f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB pinned RAM "
+                f"[{dma_tag}{align_tag}] "
                 f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM, packed in {ring.pack_s:.2f}s)",
                 flush=True,
             )

@@ -393,11 +393,40 @@ class StrataRingModuleList(nn.Module):
                 if _libc_trim is not None:
                     _libc_trim(0)
         self.pack_s: float = time.perf_counter() - t0
+        self.is_pinned_dma: bool = bool(self._host_slabs and self._host_slabs[0].is_pinned())
+        self.is_page_aligned: bool = bool(self._host_slabs and (self._host_slabs[0].data_ptr() % 4096 == 0))
         if _libc_trim is not None:
             _libc_trim(0)
 
-        # 2. Keep a clean 0-byte blueprint shell so resident blocks can be deep-copied
-        #    with 0 bytes of GPU allocation (and without cloning live QuantizedTensors).
+        # 2. Strip any ComfyUI DynamicVRAM (comfy-aimdo) C-pointer handles (_v, _pin_state,
+        #    _pins, _prefetch, _comfy_graph, etc.) from template shells BEFORE deepcopy so
+        #    ModelVBAR/HostBuffer C pointers are NEVER duplicated and double-freed in tcache!
+        #    Also enable `comfy_cast_weights = True` so mixed-precision layers (e.g. FP32 t_emb
+        #    into BF16/FP16 adaln_proj under DynamicVRAM) auto-cast cleanly.
+        _AIMDO_TRANSIENT_ATTRS = (
+            "_v",
+            "_v_block",
+            "_v_block_faulted",
+            "_pin_state",
+            "_pins",
+            "_prefetch",
+            "_comfy_graph",
+            "weight_lowvram_function",
+            "bias_lowvram_function",
+        )
+        for tmpl in self._slot_templates:
+            for sub in tmpl.modules():
+                for a in _AIMDO_TRANSIENT_ATTRS:
+                    if hasattr(sub, a):
+                        try:
+                            delattr(sub, a)
+                        except Exception:
+                            pass
+                if hasattr(sub, "comfy_cast_weights"):
+                    sub.comfy_cast_weights = True
+
+        # Keep a clean 0-byte blueprint shell so resident blocks can be deep-copied
+        # with 0 bytes of GPU allocation (and without cloning live QuantizedTensors or aimdo C ptrs).
         self._blueprint_shell: nn.Module = _copy.deepcopy(self._slot_templates[0])
 
         # Detach empty original shells from orig_blocks
@@ -832,18 +861,19 @@ class StrataRingModuleList(nn.Module):
 
     def _exec_streamed(self, slot: int, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
-        # Apply transient GPU-slot LoRA patches right before block forward (if any)
-        if self._layer_patch_fns:
-            self._apply_slot_patches(slot, idx)
         blk = self._slot_templates[slot]
         if self._enable_timing:
             cs = torch.cuda.Event(enable_timing=True)
             ce = torch.cuda.Event(enable_timing=True)
             cs.record(compute_stream)
+            if self._layer_patch_fns:
+                self._apply_slot_patches(slot, idx)
             out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
             ce.record(compute_stream)
             self._comp_events.append((cs, ce))
         else:
+            if self._layer_patch_fns:
+                self._apply_slot_patches(slot, idx)
             out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
         self._comp_done[slot].record(compute_stream)
         return out

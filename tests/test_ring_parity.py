@@ -394,6 +394,144 @@ def test_aimdo_c_pointer_not_duplicated() -> None:
     print("PASS: test_aimdo_c_pointer_not_duplicated (0 double-frees, comfy_cast_weights=True, PINNED_DMA verified)")
 
 
+def test_vsa_block_patch_both_orderings() -> None:
+    """Verify ComfyUI Model Sparse Attention (VSA) block-replace closures work BOTH before & after StrataRing."""
+    nodes_mod = import_module("ComfyUI-StrataRing.nodes")
+
+    class _FakeVSAAttn(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.head_dim = 128
+            self.qkv = nn.Linear(dim, dim, bias=False)
+            self.to_gate_compress = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.qkv(x)
+
+    class _FakeH3Block(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.attn = _FakeVSAAttn(dim)
+            self.mlp = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x: torch.Tensor, attention=None) -> torch.Tensor:
+            attn_fn = self.attn if attention is None else attention
+            return x + self.mlp(attn_fn(x))
+
+    def _make_vsa_patch(block):
+        # Mirrors comfy_extras/nodes_sparse_attention.py:make_h3_block_patch!
+        def attention(h):
+            return block.attn.qkv(h) + 0.25 * block.attn.to_gate_compress(h)
+
+        def block_patch(x):
+            assert block.attn.head_dim == 128
+            assert block.attn.to_gate_compress is not None
+            return block(x, attention=attention)
+
+        return block_patch
+
+    torch.manual_seed(314)
+    n_layers, dim = 7, 64
+    x = torch.randn(4, dim, device="cuda", dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_FakeH3Block(dim).to(torch.bfloat16) for _ in range(n_layers)])
+
+    # Reference GPU run with VSA sparse attention on every block
+    ref_gpu = copy.deepcopy(ref_blocks).to("cuda")
+    ref_patches = [_make_vsa_patch(b) for b in ref_gpu]
+    with torch.inference_mode():
+        y_ref = x
+        for _ in range(2):
+            for p in ref_patches:
+                y_ref = p(y_ref)
+
+    # Case 1: VSA attached AFTER StrataRing (even & odd slots + hybrid)
+    ring_after = StrataRingModuleList(copy.deepcopy(ref_blocks), device="cuda", enable_timing=False)
+    for cache_gb in (0.0, (2 * ring_after.slab_bytes + 4096) / (1024 ** 3)):
+        ring_after.ensure_gpu_ready(cache_vram_gb=cache_gb)
+        patches_after = [_make_vsa_patch(b) for b in ring_after]
+        with torch.inference_mode():
+            h = x
+            for _ in range(2):
+                for p in patches_after:
+                    h = p(h)
+        diff = (h - y_ref).abs().max().item()
+        assert diff == 0.0, f"VSA-after-StrataRing parity mismatch (cache={cache_gb}): {diff}"
+    ring_after.release_all()
+
+    # Case 2: VSA attached BEFORE StrataRing -> rebind upstream closure cells to live proxies!
+    blocks_before = copy.deepcopy(ref_blocks)
+    orig_ids = [id(b) for b in blocks_before]
+    patches_before = {("double_block", i): _make_vsa_patch(b) for i, b in enumerate(blocks_before)}
+    ring_before = StrataRingModuleList(blocks_before, device="cuda", enable_timing=False)
+    orig_id_to_proxy = {oid: p for oid, p in zip(orig_ids, ring_before._proxies)}
+
+    class _FakePatcher:
+        model_options = {"transformer_options": {"patches_replace": {"dit": patches_before}}}
+
+    rebound = nodes_mod._rebind_upstream_block_patches(_FakePatcher(), orig_id_to_proxy)
+    assert rebound == n_layers, f"Expected {n_layers} rebound closures, got {rebound}"
+    ring_before.ensure_gpu_ready(cache_vram_gb=0.0)
+    with torch.inference_mode():
+        h = x
+        for _ in range(2):
+            for i in range(n_layers):
+                h = patches_before[("double_block", i)](h)
+    diff2 = (h - y_ref).abs().max().item()
+    assert diff2 == 0.0, f"VSA-before-StrataRing parity mismatch: {diff2}"
+    ring_before.release_all()
+    print("PASS: test_vsa_block_patch_both_orderings (VSA before & after StrataRing, even/odd slots, exact 0.0 diff)")
+
+
+def test_mid_step_interrupt_and_recovery() -> None:
+    """Verify ComfyUI interrupt cancels mid-step cleanly within 1 block and next prompt recovers bit-exact."""
+    class _FakeInterrupt(Exception):
+        pass
+
+    torch.manual_seed(271)
+    n_layers, dim = 7, 128
+    x = torch.randn(2, 16, dim, device="cuda", dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(n_layers)])
+    ref_gpu = copy.deepcopy(ref_blocks).to("cuda")
+    with torch.inference_mode():
+        y_ref = _run_reference(ref_gpu, x, steps=2)
+
+    ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device="cuda", enable_timing=False)
+    ring.ensure_gpu_ready(cache_vram_gb=0.0)
+
+    calls = [0]
+    should_interrupt = [True]
+
+    def _check_int():
+        calls[0] += 1
+        if should_interrupt[0] and calls[0] >= 4:
+            raise _FakeInterrupt("User clicked Cancel")
+
+    ring._check_interrupt = _check_int
+    interrupted = False
+    try:
+        with torch.inference_mode():
+            h = x
+            for blk in ring:
+                h = blk(h)
+    except _FakeInterrupt:
+        interrupted = True
+    assert interrupted, "Interrupt was not raised!"
+    assert ring._active_idx == -1 and ring._active_blk is None
+    ring.reset_stream_state()
+
+    # Subsequent prompt must recover bit-exact without restarting or releasing host slabs!
+    should_interrupt[0] = False
+    with torch.inference_mode():
+        h = x
+        for _ in range(2):
+            for blk in ring:
+                h = blk(h)
+    diff = (h - y_ref).abs().max().item()
+    assert diff == 0.0, f"Post-interrupt recovery parity mismatch: {diff}"
+    ring.release_all()
+    print("PASS: test_mid_step_interrupt_and_recovery (mid-step cancel + bit-exact recovery without restart)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -402,4 +540,6 @@ if __name__ == "__main__":
     test_quantized_tensor_int8_convrot_parity_and_lora()
     test_streamed_large_lora_zero_vram_parity()
     test_aimdo_c_pointer_not_duplicated()
+    test_vsa_block_patch_both_orderings()
+    test_mid_step_interrupt_and_recovery()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

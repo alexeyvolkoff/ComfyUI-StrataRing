@@ -38,18 +38,71 @@ _DM_RING_CACHE: "weakref.WeakKeyDictionary[nn.Module, dict[str, StrataRingModule
 )
 
 
+def _rebind_closure_block_refs(
+    obj: Any,
+    orig_id_to_proxy: dict[int, Any],
+    visited: set[int],
+) -> int:
+    """Recursively rebind closure cells referencing packed original blocks to live StrataRing proxies.
+
+    Enables upstream block-replace patches such as ComfyUI's `Model Sparse Attention` (VSA /
+    `make_h3_block_patch`) to work identically whether placed BEFORE or AFTER `StrataRing Offload`.
+    """
+    oid = id(obj)
+    if oid in visited:
+        return 0
+    visited.add(oid)
+    rebound = 0
+    closure = getattr(obj, "__closure__", None)
+    if closure:
+        for cell in closure:
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            proxy = orig_id_to_proxy.get(id(val))
+            if proxy is not None:
+                cell.cell_contents = proxy
+                rebound += 1
+            elif callable(val) and getattr(val, "__closure__", None):
+                rebound += _rebind_closure_block_refs(val, orig_id_to_proxy, visited)
+    return rebound
+
+
+def _rebind_upstream_block_patches(
+    model_patcher: Any,
+    orig_id_to_proxy: dict[int, Any],
+) -> int:
+    if not orig_id_to_proxy:
+        return 0
+    topts = getattr(model_patcher, "model_options", {}).get("transformer_options")
+    if not isinstance(topts, dict):
+        return 0
+    patches_replace = topts.get("patches_replace")
+    if not isinstance(patches_replace, dict):
+        return 0
+    rebound = 0
+    visited: set[int] = set()
+    for group in patches_replace.values():
+        if isinstance(group, dict):
+            for fn in group.values():
+                rebound += _rebind_closure_block_refs(fn, orig_id_to_proxy, visited)
+    return rebound
+
+
 def _discover_or_attach_rings(
     dm: nn.Module,
     device: torch.device,
-) -> dict[str, StrataRingModuleList]:
+) -> tuple[dict[str, StrataRingModuleList], dict[int, Any]]:
     """Find or pack all qualifying homogeneous DiT ModuleLists on `diffusion_model`."""
     cached = _DM_RING_CACHE.get(dm)
     if cached:
         # Verify rings are still attached on `dm`
         if all(getattr(dm, attr, None) is ring for attr, ring in cached.items()):
-            return cached
+            return cached, {}
 
     rings: dict[str, StrataRingModuleList] = {}
+    orig_id_to_proxy: dict[int, Any] = {}
     for attr in _CANDIDATE_BLOCK_ATTRS:
         obj = getattr(dm, attr, None)
         if isinstance(obj, StrataRingModuleList):
@@ -59,9 +112,12 @@ def _discover_or_attach_rings(
             spec = inspect_homogeneous_module_list(obj, min_blocks=4, min_total_bytes=128 * 1024 * 1024)
             if spec is None:
                 continue
+            orig_ids = [id(b) for b in obj]
             ring = StrataRingModuleList(obj, device=device, enable_timing=True)
             setattr(dm, attr, ring)
             rings[attr] = ring
+            for oid, proxy in zip(orig_ids, ring._proxies):
+                orig_id_to_proxy[oid] = proxy
             q_tag = " [quantized]" if ring.has_quantized_weights else ""
             dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
             align_tag = ", 4KB-aligned" if ring.is_page_aligned else ""
@@ -79,7 +135,7 @@ def _discover_or_attach_rings(
         )
 
     _DM_RING_CACHE[dm] = rings
-    return rings
+    return rings, orig_id_to_proxy
 
 
 def _stage_patch_item_to_device(patch_item: tuple, device: torch.device) -> tuple:
@@ -541,8 +597,22 @@ class StrataRingOffload:
         dm = m.model.diffusion_model
         load_device = m.load_device if getattr(m.load_device, "type", "") == "cuda" else mm.get_torch_device()
 
-        rings = _discover_or_attach_rings(dm, device=load_device)
+        rings, orig_id_to_proxy = _discover_or_attach_rings(dm, device=load_device)
         ring_attrs = tuple(rings.keys())
+
+        # Wire ComfyUI interrupt checker onto every ring (responds within ~1 block on Cancel)
+        for ring in rings.values():
+            ring._check_interrupt = mm.throw_exception_if_processing_interrupted
+
+        # Rebind any upstream block-replace closures (e.g. Model Sparse Attention / VSA placed
+        # BEFORE StrataRingOffload) so they resolve dynamically to live GPU slots!
+        rebound = _rebind_upstream_block_patches(m, orig_id_to_proxy)
+        if rebound > 0:
+            print(
+                f"[StrataRing] Rebound {rebound} upstream block-patch closure(s) (e.g. Model Sparse Attention / VSA) "
+                f"to live StrataRing proxies",
+                flush=True,
+            )
 
         # Bit-exact long-context activation VRAM savers (activates only for >16k tokens, 0 overhead otherwise)
         _install_long_context_activation_savers(dm)
@@ -651,6 +721,9 @@ class StrataRingOffload:
                 for ring in rings.values():
                     ring.set_layer_patches(None, {})
                     ring.release_gpu()
+            else:
+                for ring in rings.values():
+                    ring.reset_stream_state()
 
         def _on_detach(patcher: Any, unpatch_all: bool = True) -> None:
             for ring in rings.values():

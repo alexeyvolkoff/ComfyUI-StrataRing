@@ -311,6 +311,10 @@ class _RingBlockCallable:
     def __getattr__(self, name: str) -> Any:
         ring = object.__getattribute__(self, "_ring")
         idx = object.__getattribute__(self, "_idx")
+        # During active block execution (e.g. ComfyUI Model Sparse Attention / VSA calling
+        # `block.attn`), always resolve to the live GPU slot (slot 0, slot 1, or resident)!
+        if ring._active_idx == idx and ring._active_blk is not None:
+            return getattr(ring._active_blk, name)
         res_blk = ring._resident_blocks.get(idx)
         if res_blk is not None:
             return getattr(res_blk, name)
@@ -461,7 +465,10 @@ class StrataRingModuleList(nn.Module):
         self._quant_layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
         self._resident_patched_fingerprint: Any = None
 
-        # Telemetry accumulators
+        # Runtime execution / interrupt / telemetry state
+        self._active_idx: int = -1
+        self._active_blk: Optional[nn.Module] = None
+        self._check_interrupt: Optional[Callable[[], None]] = None
         self._step_count: int = 0
         self._comp_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         self._dma_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
@@ -656,9 +663,26 @@ class StrataRingModuleList(nn.Module):
         self._gpu_ready = False
         self._comp_events.clear()
         self._dma_events.clear()
+        self._active_idx = -1
+        self._active_blk = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    def reset_stream_state(self) -> None:
+        """Cleanly synchronize and reset ring event/slot state (safe recovery after mid-step interrupt)."""
+        self._active_idx = -1
+        self._active_blk = None
+        if not self._gpu_ready:
+            return
+        try:
+            torch.cuda.synchronize(self._device)
+        except Exception:
+            pass
+        self._slot_loaded_idx = [-1] * max(len(self._dev_slabs), 1)
+        self._slot_patched = [False] * max(len(self._dev_slabs), 1)
+        self._start_slot = 0
+        self._initialized_events = False
 
     def release_all(self) -> None:
         """Free both GPU VRAM slabs and pinned host slabs."""
@@ -776,6 +800,9 @@ class StrataRingModuleList(nn.Module):
 
     def _exec_block(self, idx: int, args: tuple, kwargs: dict) -> Any:
         """Schedule async lookahead DMA and execute block `idx` on GPU."""
+        if self._check_interrupt is not None:
+            self._check_interrupt()
+
         if not self._gpu_ready:
             self.ensure_gpu_ready()
 
@@ -810,6 +837,13 @@ class StrataRingModuleList(nn.Module):
         # General 2-slot ping-pong ring (supports BOTH even and odd M!)
         cur = (self._start_slot + k) & 1
         nxt = (cur + 1) & 1
+
+        # Host backpressure on slot `cur`'s PREVIOUS compute (2 blocks ago):
+        # Adds 0 ms GPU stall (block k-1 is still executing on GPU) while preventing Python
+        # from queueing 50 blocks ahead so ComfyUI's Cancel/Interrupt responds within ~1 block!
+        self._comp_done[cur].synchronize()
+        if self._check_interrupt is not None:
+            self._check_interrupt()
 
         if self._slot_loaded_idx[cur] != idx:
             self._enqueue_prefetch(cur, idx)
@@ -850,34 +884,46 @@ class StrataRingModuleList(nn.Module):
     def _exec_resident(self, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
         blk = self._resident_blocks[idx]
-        if self._enable_timing:
-            cs = torch.cuda.Event(enable_timing=True)
-            ce = torch.cuda.Event(enable_timing=True)
-            cs.record(compute_stream)
-            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
-            ce.record(compute_stream)
-            self._comp_events.append((cs, ce))
-            return out
-        return self._call_block_with_quant_patches(blk, idx, args, kwargs)
+        self._active_idx = idx
+        self._active_blk = blk
+        try:
+            if self._enable_timing:
+                cs = torch.cuda.Event(enable_timing=True)
+                ce = torch.cuda.Event(enable_timing=True)
+                cs.record(compute_stream)
+                out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
+                ce.record(compute_stream)
+                self._comp_events.append((cs, ce))
+                return out
+            return self._call_block_with_quant_patches(blk, idx, args, kwargs)
+        finally:
+            self._active_idx = -1
+            self._active_blk = None
 
     def _exec_streamed(self, slot: int, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
         blk = self._slot_templates[slot]
-        if self._enable_timing:
-            cs = torch.cuda.Event(enable_timing=True)
-            ce = torch.cuda.Event(enable_timing=True)
-            cs.record(compute_stream)
-            if self._layer_patch_fns:
-                self._apply_slot_patches(slot, idx)
-            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
-            ce.record(compute_stream)
-            self._comp_events.append((cs, ce))
-        else:
-            if self._layer_patch_fns:
-                self._apply_slot_patches(slot, idx)
-            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
-        self._comp_done[slot].record(compute_stream)
-        return out
+        self._active_idx = idx
+        self._active_blk = blk
+        try:
+            if self._enable_timing:
+                cs = torch.cuda.Event(enable_timing=True)
+                ce = torch.cuda.Event(enable_timing=True)
+                cs.record(compute_stream)
+                if self._layer_patch_fns:
+                    self._apply_slot_patches(slot, idx)
+                out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
+                ce.record(compute_stream)
+                self._comp_events.append((cs, ce))
+            else:
+                if self._layer_patch_fns:
+                    self._apply_slot_patches(slot, idx)
+                out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
+            return out
+        finally:
+            self._active_idx = -1
+            self._active_blk = None
+            self._comp_done[slot].record(compute_stream)
 
     def get_stats(self, wall_sampling_s: float) -> dict[str, Any]:
         if not self._gpu_ready and not self._comp_events:

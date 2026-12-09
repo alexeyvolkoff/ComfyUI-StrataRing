@@ -353,6 +353,50 @@ def test_streamed_large_lora_zero_vram_parity() -> None:
     print("PASS: test_streamed_large_lora_zero_vram_parity (0 B resident VRAM, exact 0.0 diff)")
 
 
+def test_pinned_alloc_failure_falls_back_to_pageable() -> None:
+    """If cudaHostAlloc fails mid-pack, the ring finishes in pageable RAM and still matches the reference."""
+    torch.manual_seed(31)
+    device = torch.device("cuda")
+    n_layers = 6
+    x = torch.randn(2, 16, 256, device=device, dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyBlock(256).to(dtype=torch.bfloat16) for _ in range(n_layers)])
+    with torch.inference_mode():
+        y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
+
+    real_empty = torch.empty
+    pinned_calls = [0]
+
+    def _flaky_empty(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            pinned_calls[0] += 1
+            if pinned_calls[0] > 2:
+                raise RuntimeError("CUDA error: out of memory (simulated cudaHostAlloc failure)")
+        return real_empty(*args, **kwargs)
+
+    torch.empty = _flaky_empty
+    try:
+        ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device=device, enable_timing=False)
+    finally:
+        torch.empty = real_empty
+
+    assert pinned_calls[0] == 3, f"Expected pinning to stop after the first failure, got {pinned_calls[0]} attempts"
+    assert ring.is_pinned_dma is False
+    assert [s.is_pinned() for s in ring._host_slabs] == [True, True] + [False] * (n_layers - 2)
+
+    for num_res in (0, 2):
+        cache_gb = (num_res * ring.slab_bytes + 4096) / (1024 ** 3) if num_res > 0 else 0.0
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb)
+        with torch.inference_mode():
+            h = x
+            for _ in range(2):
+                for blk in ring:
+                    h = blk(h)
+        max_diff = (h - y_ref).abs().max().item()
+        assert max_diff == 0.0, f"Pageable fallback parity mismatch (res={num_res}): {max_diff}"
+    ring.release_all()
+    print("PASS: test_pinned_alloc_failure_falls_back_to_pageable (2 pinned + 4 pageable slabs, exact 0.0 diff)")
+
+
 def test_aimdo_c_pointer_not_duplicated() -> None:
     """Verify DynamicVRAM/aimdo transient handles (_v, _pin_state) are stripped before deepcopy (no double-free)."""
     freed_ptrs: set[int] = set()
@@ -401,5 +445,6 @@ if __name__ == "__main__":
     test_minimax_h3_ltx2_prefetch_queue_pattern()
     test_quantized_tensor_int8_convrot_parity_and_lora()
     test_streamed_large_lora_zero_vram_parity()
+    test_pinned_alloc_failure_falls_back_to_pageable()
     test_aimdo_c_pointer_not_duplicated()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

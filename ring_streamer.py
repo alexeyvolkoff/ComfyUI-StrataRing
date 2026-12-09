@@ -152,20 +152,40 @@ def inspect_homogeneous_module_list(
 
 
 class _RingBlockCallable:
-    """Thin callable yielded by StrataRingModuleList.__iter__ / __getitem__."""
+    """Lazy proxy yielded by `StrataRingModuleList.__iter__` / `__getitem__`.
 
-    __slots__ = ("_ring", "_slot", "_idx", "_is_resident")
+    Deferring DMA scheduling until `__call__` guarantees that inspection patterns
+    such as `list(self.blocks)` (used by ComfyUI's `make_prefetch_queue` in MiniMax H3
+    and LTX-2) or slicing `self.blocks[:k]` trigger ZERO premature transfers or step
+    increments. Exposes empty `.modules()` / `.parameters()` iterators so host prefetch
+    walkers safely treat StrataRing-managed blocks as a no-op.
+    """
 
-    def __init__(self, ring: "StrataRingModuleList", slot: int, idx: int, is_resident: bool):
+    __slots__ = ("_ring", "_idx")
+
+    def __init__(self, ring: "StrataRingModuleList", idx: int):
         self._ring = ring
-        self._slot = slot
         self._idx = idx
-        self._is_resident = is_resident
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if self._is_resident:
-            return self._ring._exec_resident(self._idx, args, kwargs)
-        return self._ring._exec_streamed(self._slot, self._idx, args, kwargs)
+        return self._ring._exec_block(self._idx, args, kwargs)
+
+    def modules(self) -> Iterator[nn.Module]:
+        return iter(())
+
+    def parameters(self, recurse: bool = True) -> Iterator[nn.Parameter]:
+        return iter(())
+
+    def named_parameters(self, prefix: str = "", recurse: bool = True) -> Iterator[tuple[str, nn.Parameter]]:
+        return iter(())
+
+    def __getattr__(self, name: str) -> Any:
+        ring = object.__getattribute__(self, "_ring")
+        idx = object.__getattribute__(self, "_idx")
+        res_blk = ring._resident_blocks.get(idx)
+        if res_blk is not None:
+            return getattr(res_blk, name)
+        return getattr(ring._slot_templates[0], name)
 
 
 class StrataRingModuleList(nn.Module):
@@ -256,6 +276,11 @@ class StrataRingModuleList(nn.Module):
         self._step_count: int = 0
         self._comp_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         self._dma_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+
+        # Stable per-block lazy proxies (zero DMA on list(self.blocks) / indexing)
+        self._proxies: list[_RingBlockCallable] = [
+            _RingBlockCallable(self, i) for i in range(self._n_layers)
+        ]
 
     def __len__(self) -> int:
         return self._n_layers
@@ -536,98 +561,68 @@ class StrataRingModuleList(nn.Module):
                 view = slab[entry.offset : entry.offset + entry.nbytes].view(entry.dtype).view(entry.shape)
                 fn(view)
 
-    def __getitem__(self, idx: int) -> _RingBlockCallable:
-        """Support indexed access `blocks[i](...)` in addition to `for b in blocks:`."""
-        if idx < 0:
-            idx += self._n_layers
-        if idx < 0 or idx >= self._n_layers:
-            raise IndexError(idx)
+    def __getitem__(self, idx: int | slice) -> _RingBlockCallable | list[_RingBlockCallable]:
+        """Return lazy block proxy (or slice of proxies) with zero premature DMA."""
+        return self._proxies[idx]
+
+    def __iter__(self) -> Iterator[_RingBlockCallable]:
+        """Yield lazy block proxies with zero premature DMA (safe for `list(self.blocks)`)."""
+        return iter(self._proxies)
+
+    def _exec_block(self, idx: int, args: tuple, kwargs: dict) -> Any:
+        """Schedule async lookahead DMA and execute block `idx` on GPU."""
         if not self._gpu_ready:
             self.ensure_gpu_ready()
-        if idx in self._resident_indices:
-            return _RingBlockCallable(self, -1, idx, is_resident=True)
+
         compute_stream = torch.cuda.current_stream(self._device)
         if not self._initialized_events:
             for ev in self._comp_done:
                 ev.record(compute_stream)
             self._initialized_events = True
-        k = self._stream_pos[idx]
+
+        if idx == 0:
+            self._step_count += 1
+
         m = len(self._stream_order)
+
+        if idx in self._resident_indices:
+            # Opportunistically prime the first streamed block while resident block 0 computes
+            if idx == 0 and m > 0:
+                first_idx = self._stream_order[0]
+                slot0 = 0 if m == 1 else self._start_slot
+                if self._slot_loaded_idx[slot0] != first_idx:
+                    self._enqueue_prefetch(slot0, first_idx)
+            return self._exec_resident(idx, args, kwargs)
+
+        k = self._stream_pos[idx]
+
         if m == 1:
             if self._slot_loaded_idx[0] != idx:
                 self._enqueue_prefetch(0, idx)
             compute_stream.wait_event(self._dma_done[0])
-            return _RingBlockCallable(self, 0, idx, is_resident=False)
-        slot = k & 1
-        if self._slot_loaded_idx[slot] != idx:
-            self._enqueue_prefetch(slot, idx)
-        compute_stream.wait_event(self._dma_done[slot])
-        nxt_k = (k + 1) % m
-        nxt_slot = (k + 1) & 1
-        if nxt_slot != slot:
-            self._enqueue_prefetch(nxt_slot, self._stream_order[nxt_k])
-        return _RingBlockCallable(self, slot, idx, is_resident=False)
+            return self._exec_streamed(0, idx, args, kwargs)
 
-    def __iter__(self) -> Iterator[_RingBlockCallable]:
-        if not self._gpu_ready:
-            self.ensure_gpu_ready()
+        # General 2-slot ping-pong ring (supports BOTH even and odd M!)
+        cur = (self._start_slot + k) & 1
+        nxt = (cur + 1) & 1
 
-        compute_stream = torch.cuda.current_stream(self._device)
-        if not self._initialized_events:
-            for ev in self._comp_done:
-                ev.record(compute_stream)
-            self._initialized_events = True
+        if self._slot_loaded_idx[cur] != idx:
+            self._enqueue_prefetch(cur, idx)
 
-        self._step_count += 1
-        m = len(self._stream_order)
+        # Wait for current block DMA to finish before patching/computing
+        compute_stream.wait_event(self._dma_done[cur])
 
-        if m == 0:
-            # 100% resident in VRAM — zero DMA overhead
-            for i in range(self._n_layers):
-                yield _RingBlockCallable(self, -1, i, is_resident=True)
-            return
+        # Cross-step lookahead prefetch into the OTHER slot (`nxt != cur` always holds!)
+        next_idx = self._stream_order[(k + 1) % m]
+        self._enqueue_prefetch(nxt, next_idx)
 
-        if m == 1:
-            # Only 1 non-resident block: load once into slot 0 and reuse
-            only_idx = self._stream_order[0]
-            if self._slot_loaded_idx[0] != only_idx:
-                self._enqueue_prefetch(0, only_idx)
-            for i in range(self._n_layers):
-                if i in self._resident_indices:
-                    yield _RingBlockCallable(self, -1, i, is_resident=True)
-                else:
-                    compute_stream.wait_event(self._dma_done[0])
-                    yield _RingBlockCallable(self, 0, i, is_resident=False)
-            return
+        out = self._exec_streamed(cur, idx, args, kwargs)
 
-        # General 2-slot ping-pong ring (works for BOTH even and odd M!)
-        start_slot = self._start_slot
-        first_idx = self._stream_order[0]
-        if self._slot_loaded_idx[start_slot] != first_idx:
-            self._enqueue_prefetch(start_slot, first_idx)
+        # Advance start slot after last streamed block so odd M finds stream_order[0] already prefetched!
+        if k == m - 1:
+            self._start_slot = (self._start_slot + m) & 1
 
-        stream_k = 0
-        for i in range(self._n_layers):
-            if i in self._resident_indices:
-                # Resident block computes purely on GPU while DMA prefetches next streamed block!
-                yield _RingBlockCallable(self, -1, i, is_resident=True)
-                continue
-
-            cur = (start_slot + stream_k) & 1
-            nxt = (start_slot + stream_k + 1) & 1
-
-            # Wait for current block DMA to finish before patching/computing
-            compute_stream.wait_event(self._dma_done[cur])
-
-            # Cross-step lookahead prefetch into the OTHER slot (`nxt != cur` always holds!)
-            next_idx = self._stream_order[(stream_k + 1) % m]
-            self._enqueue_prefetch(nxt, next_idx)
-
-            yield _RingBlockCallable(self, cur, i, is_resident=False)
-            stream_k += 1
-
-        # Advance start slot so odd M seamlessly finds stream_order[0] already prefetched!
-        self._start_slot = (start_slot + m) & 1
+        return out
 
     def _exec_resident(self, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)

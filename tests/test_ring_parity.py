@@ -159,8 +159,48 @@ def test_immutable_base_and_lora_switching() -> None:
     print("PASS: test_immutable_base_and_lora_switching (exact 0.0 diff with & without LoRA across all cache modes + state_dict)")
 
 
+def test_minimax_h3_ltx2_prefetch_queue_pattern():
+    """Verify ComfyUI MiniMax H3 / LTX-2 `make_prefetch_queue(list(self.blocks))` triggers ZERO premature DMA."""
+    torch.manual_seed(99)
+    n_layers, dim = 7, 128
+    ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(n_layers)])
+    x = torch.randn(2, 16, dim, device="cuda", dtype=torch.bfloat16)
+
+    with torch.inference_mode():
+        ref_gpu = copy.deepcopy(ref_blocks).to("cuda")
+        y_ref = x
+        for _ in range(2):
+            for blk in ref_gpu:
+                y_ref = blk(y_ref)
+        del ref_gpu
+
+    ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device="cuda", enable_timing=True)
+    ring.ensure_gpu_ready(cache_vram_gb=0.0)
+    ring.reset_stats()
+
+    # Exact MiniMax H3 / LTX-2 pattern: list(self.blocks) + root.modules() BEFORE loop!
+    with torch.inference_mode():
+        h = x
+        for _ in range(2):
+            queue = list(ring)
+            assert len(queue) == n_layers
+            for root in queue:
+                assert list(root.modules()) == []
+            assert len(ring._dma_events) == 0 or ring._step_count == 1
+            for i, blk in enumerate(ring):
+                assert blk is queue[i]
+                h = blk(h)
+
+    diff = (h - y_ref).abs().max().item()
+    assert diff == 0.0, f"MiniMax/LTX-2 pattern parity mismatch: {diff}"
+    assert ring._step_count == 2, f"Expected 2 steps, got {ring._step_count}"
+    ring.release_all()
+    print("PASS: test_minimax_h3_ltx2_prefetch_queue_pattern (0 premature DMA, exact 0.0 diff)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
     test_immutable_base_and_lora_switching()
+    test_minimax_h3_ltx2_prefetch_queue_pattern()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

@@ -266,6 +266,35 @@ def _try_build_fast_lora_op(
     return _apply_fast
 
 
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def _make_fp8_patch(
+    ops: list[Callable[[torch.Tensor], None]],
+    key: str,
+    compute_dtype: torch.dtype,
+) -> Callable[[torch.Tensor], None]:
+    """Apply `ops` to a plain FP8 weight the same way ComfyUI's `patch_weight_to_device` does.
+
+    PyTorch has no `addmm_` for float8, and doing LoRA math in FP8 would lose the delta,
+    so the chain runs on a temporary `compute_dtype` copy and the result is written back
+    with ComfyUI's per-key seeded stochastic rounding. Costs one transient copy of the
+    layer weight per patched layer.
+    """
+    import comfy.float
+    import comfy.utils
+
+    seed = comfy.utils.string_to_seed(key)
+
+    def _apply_fp8(weight_view: torch.Tensor) -> None:
+        tmp = weight_view.to(compute_dtype)
+        for op in ops:
+            op(tmp)
+        weight_view.copy_(comfy.float.stochastic_rounding(tmp, weight_view.dtype, seed=seed))
+
+    return _apply_fp8
+
+
 def _estimate_patch_bytes(raw_patches: dict[str, list], prefix: str) -> int:
     """Estimate total tensor bytes across all patches targeting `prefix`."""
     total = 0
@@ -301,6 +330,7 @@ def _compile_layer_patch_fns(
     for 0 MB resident LoRA VRAM.
     """
     import comfy.lora
+    import comfy.model_management
 
     prefix = f"diffusion_model.{attr}."
     patch_bytes = _estimate_patch_bytes(raw_patches, prefix)
@@ -331,7 +361,11 @@ def _compile_layer_patch_fns(
 
         # Compile each patch in the chain: zero-alloc Tensor Core `addmm_` for standard LoRAs,
         # universal `comfy.lora.calculate_weight` fallback for exotic adapters (DoRA/LoHa/LoKr/diff).
-        target_dtype = entry.quant.orig_dtype if entry.quant is not None else entry.dtype
+        is_plain_fp8 = entry.quant is None and entry.dtype in _FP8_DTYPES
+        if is_plain_fp8:
+            target_dtype = comfy.model_management.lora_compute_dtype(device)
+        else:
+            target_dtype = entry.quant.orig_dtype if entry.quant is not None else entry.dtype
         ops: list[Callable[[torch.Tensor], None]] = []
         for p in patch_list:
             fast_op = _try_build_fast_lora_op(p, device, target_dtype, stream_from_cpu=stream_from_cpu)
@@ -355,7 +389,9 @@ def _compile_layer_patch_fns(
 
                 ops.append(_make_fallback(key, staged_one))
 
-        if len(ops) == 1:
+        if is_plain_fp8 and ops:
+            compiled.setdefault(layer_idx, []).append((param_name, _make_fp8_patch(ops, key, target_dtype)))
+        elif len(ops) == 1:
             compiled.setdefault(layer_idx, []).append((param_name, ops[0]))
         elif ops:
             def _make_chain(chain: list[Callable[[torch.Tensor], None]]) -> Callable[[torch.Tensor], None]:

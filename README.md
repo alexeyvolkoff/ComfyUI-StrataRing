@@ -72,6 +72,16 @@ Nothing magical here — **StrataRing** applies classic GPU systems engineering 
 
 ## Installation
 
+### Option 1: Comfy Registry / ComfyUI-Manager (Recommended)
+
+```bash
+comfy node install strataring
+```
+
+Or search for **StrataRing** in ComfyUI-Manager ([Comfy Registry page](https://registry.comfy.org/publishers/shinylark98/nodes/strataring)).
+
+### Option 2: Manual `git clone`
+
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/alexeyvolkoff/ComfyUI-StrataRing.git

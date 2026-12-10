@@ -18,3 +18,4 @@ Repository = "https://github.com/alexeyvolkoff/ComfyUI-StrataRing"
 [tool.comfy]
 PublisherId = "shinylark98"
 DisplayName = "StrataRing"
+Icon = "https://raw.githubusercontent.com/alexeyvolkoff/ComfyUI-StrataRing/main/assets/icon.png"

@@ -95,7 +95,7 @@ Insert **`StrataRing Offload (Zero-Stall BF16)`** (`model_patches/memory`) **aft
 |---|---|---|
 | `vram_cache_mode` | `auto_hybrid` | `auto_hybrid` pins interleaved blocks in spare VRAM above headroom; `pure_ring_min_vram` strictly uses 2 GPU slabs (lowest VRAM, ideal for 6–8 GB cards); `manual_gb` pins up to `manual_cache_gb`. |
 | `manual_cache_gb` | `0.0` | Extra VRAM budget (GB) for interleaved resident blocks when `vram_cache_mode = manual_gb`. |
-| `vram_headroom_gb` | `2.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. |
+| `vram_headroom_gb` | `3.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. Video models (MiniMax, Wan, LTX, HunyuanVideo, CogVideo, Cosmos) are raised to at least `8.0`; use `pure_ring_min_vram` to go lower. |
 | `free_vram_after_sampling` | `True` | Frees GPU ring slabs immediately after `KSampler` finishes so VAE decode gets maximum VRAM. Pinned host slabs remain warm in CPU RAM (`0.00 s` repack on the next prompt). |
 | `log_stats` | `True` | Prints a 1-line summary (`hidden_dma_pct`, compute vs DMA ms, resident blocks, ring VRAM) after sampling. |
 

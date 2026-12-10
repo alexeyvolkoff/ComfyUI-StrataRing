@@ -548,7 +548,11 @@ class StrataRingOffload:
                         "min": 1.0,
                         "max": 16.0,
                         "step": 0.5,
-                        "tooltip": "VRAM headroom (GB) reserved for activations, attention, and VAE in auto_hybrid mode.",
+                        "tooltip": (
+                            "VRAM headroom (GB) reserved for activations, attention, and VAE in auto_hybrid mode. "
+                            "Video models (MiniMax, Wan, LTX, HunyuanVideo, CogVideo, Cosmos) use at least 8.0 GB; "
+                            "pick pure_ring_min_vram for less."
+                        ),
                     },
                 ),
                 "free_vram_after_sampling": (

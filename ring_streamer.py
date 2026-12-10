@@ -27,12 +27,15 @@ from __future__ import annotations
 
 import dataclasses
 import gc
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
 import torch
 import torch.nn as nn
+
+logger = logging.getLogger("ComfyUI-StrataRing")
 
 
 @dataclass(frozen=True)
@@ -367,13 +370,29 @@ class StrataRingModuleList(nn.Module):
             pass
 
         t0 = time.perf_counter()
+        pin_host = True
         self._host_slabs: list[torch.Tensor] = []
         self._slot_templates: list[nn.Module] = []
         for i in range(self._n_layers):
             blk = orig_blocks[i]
             p_map = dict(blk.named_parameters())
             b_map = dict(blk.named_buffers())
-            slab = torch.empty(self.slab_bytes, dtype=torch.uint8, pin_memory=True)
+            slab = None
+            if pin_host:
+                try:
+                    slab = torch.empty(self.slab_bytes, dtype=torch.uint8, pin_memory=True)
+                except RuntimeError as exc:
+                    # Earlier blocks are already packed and their original weights freed, so
+                    # raising here would leave the model gutted. Keep going in pageable RAM:
+                    # slower H2D copies that no longer overlap compute, but correct output.
+                    pin_host = False
+                    logger.warning(
+                        "[StrataRing] Pinned host allocation failed at block %d/%d (%s); "
+                        "packing the remaining blocks into pageable RAM, transfers will not overlap compute",
+                        i, self._n_layers, exc,
+                    )
+            if slab is None:
+                slab = torch.empty(self.slab_bytes, dtype=torch.uint8)
             for e in self._entries:
                 src = p_map[e.name].data if e.is_param else b_map[e.name]
                 _pack_entry_into_slab(slab, src, e)
@@ -397,7 +416,7 @@ class StrataRingModuleList(nn.Module):
                 if _libc_trim is not None:
                     _libc_trim(0)
         self.pack_s: float = time.perf_counter() - t0
-        self.is_pinned_dma: bool = bool(self._host_slabs and self._host_slabs[0].is_pinned())
+        self.is_pinned_dma: bool = bool(self._host_slabs) and all(s.is_pinned() for s in self._host_slabs)
         self.is_page_aligned: bool = bool(self._host_slabs and (self._host_slabs[0].data_ptr() % 4096 == 0))
         if _libc_trim is not None:
             _libc_trim(0)

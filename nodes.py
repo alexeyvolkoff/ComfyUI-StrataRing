@@ -644,10 +644,9 @@ class StrataRingOffload:
         # BEFORE StrataRingOffload) so they resolve dynamically to live GPU slots!
         rebound = _rebind_upstream_block_patches(m, orig_id_to_proxy)
         if rebound > 0:
-            print(
+            logger.info(
                 f"[StrataRing] Rebound {rebound} upstream block-patch closure(s) (e.g. Model Sparse Attention / VSA) "
-                f"to live StrataRing proxies",
-                flush=True,
+                f"to live StrataRing proxies"
             )
 
         # Bit-exact long-context activation VRAM savers (activates only for >16k tokens, 0 overhead otherwise)

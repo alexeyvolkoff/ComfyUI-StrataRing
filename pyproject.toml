@@ -16,5 +16,5 @@ Repository = "https://github.com/alexeyvolkoff/ComfyUI-StrataRing"
 "Bug Tracker" = "https://github.com/alexeyvolkoff/ComfyUI-StrataRing/issues"
 
 [tool.comfy]
-PublisherId = ""
+PublisherId = "shinylark98"
 DisplayName = "StrataRing"

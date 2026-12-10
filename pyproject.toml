@@ -1,7 +1,7 @@
 [project]
 name = "strataring"
 description = "Run full-precision BF16 DiT models on 8-12 GB GPUs with a pinned 2-slot ring buffer, lookahead PCIe prefetch and in-place LoRA patching."
-version = "0.1.1"
+version = "0.1.2"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []

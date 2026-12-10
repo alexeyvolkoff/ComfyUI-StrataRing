@@ -625,6 +625,116 @@ def test_mid_step_interrupt_and_recovery() -> None:
     print("PASS: test_mid_step_interrupt_and_recovery (mid-step cancel + bit-exact recovery without restart)")
 
 
+def test_comfy_kitchen_int8_convrot_live_scale_parity() -> None:
+    """Regression test: `nn.Parameter(QuantizedTensor)` in comfy_kitchen clones `_params.scale`
+    on `aten.detach`, detaching scales from the GPU ring slab unless rebound zero-copy.
+    """
+    try:
+        import json
+        import comfy.ops as ops
+        from comfy_kitchen.tensor import QuantizedTensor
+    except Exception:
+        print("SKIP: test_comfy_kitchen_int8_convrot_live_scale_parity (comfy_kitchen not on PYTHONPATH)")
+        return
+
+    torch.manual_seed(777)
+    Ops = ops.mixed_precision_ops(compute_dtype=torch.bfloat16)
+
+    class _MiniH3Int8Block(nn.Module):
+        def __init__(self, convrot: bool):
+            super().__init__()
+            self.fc1 = Ops.Linear(512, 1024, bias=True, device="cpu", dtype=torch.bfloat16)
+            self.fc2 = Ops.Linear(512, 512, bias=True, device="cpu", dtype=torch.bfloat16)
+            for lin, shape in ((self.fc1, (1024, 512)), (self.fc2, (512, 512))):
+                w_f = torch.randn(shape, dtype=torch.bfloat16, device="cuda") * 0.05
+                qt = QuantizedTensor.from_float(
+                    w_f, "TensorWiseINT8Layout", per_channel=convrot, convrot=convrot
+                )
+                sd = qt.state_dict("weight")
+                qconf: dict = {"format": "int8_tensorwise"}
+                if convrot:
+                    qconf["convrot"] = True
+                    qconf["convrot_groupsize"] = 256
+                sd["comfy_quant"] = torch.tensor(list(json.dumps(qconf).encode()), dtype=torch.uint8)
+                sd["bias"] = torch.randn(shape[0], dtype=torch.bfloat16) * 0.01
+                lin.load_state_dict({k: v.cpu() for k, v in sd.items()}, strict=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return ops.linear_input_act(self.fc2, self.fc1(x), "swiglu")
+
+    x = torch.randn(16, 512, device="cuda", dtype=torch.bfloat16)
+    for convrot in (False, True):
+        blocks = nn.ModuleList([_MiniH3Int8Block(convrot=convrot) for _ in range(5)])
+        ref = nn.ModuleList([_MiniH3Int8Block(convrot=convrot) for _ in range(5)])
+        for r, b in zip(ref, blocks):
+            r.load_state_dict(b.state_dict())
+        ref.to("cuda")
+        with torch.inference_mode():
+            y_ref = x
+            for b in ref:
+                y_ref = b(y_ref)
+
+        ring = StrataRingModuleList(blocks, device="cuda", enable_timing=False)
+        for cache_gb in (0.0, (2 * ring.slab_bytes + 4096) / (1024 ** 3)):
+            ring.ensure_gpu_ready(device="cuda", cache_vram_gb=cache_gb)
+            # Verify parameter `_params.scale` is a zero-copy view inside `_dev_slabs[0]`
+            if ring._dev_slabs:
+                w0 = ring._slot_templates[0].fc1.weight
+                e0 = ring._entry_by_name["fc1.weight"]
+                s_off = e0.quant.tensor_fields[0].offset
+                assert w0._params.scale.data_ptr() == ring._dev_slabs[0].data_ptr() + s_off
+            with torch.inference_mode():
+                for step in range(3):
+                    y_ring = x
+                    for b in ring:
+                        y_ring = b(y_ring)
+                    diff = (y_ref - y_ring).abs().max().item()
+                    assert diff == 0.0, f"INT8 convrot={convrot} cache={cache_gb} step={step}: diff={diff}"
+        ring.release_all()
+    print("PASS: test_comfy_kitchen_int8_convrot_live_scale_parity (comfy_kitchen INT8 + ConvRot, exact 0.0 diff)")
+
+
+def test_pinned_host_ram_released_on_model_eviction() -> None:
+    """Regression test: dropping a StrataRingModuleList breaks all cycles immediately and
+    flushes PyTorch's CachingHostAllocator (`/dev/zero`) across consecutive model switches.
+    """
+    import weakref
+
+    def _dev_zero_mb() -> float:
+        try:
+            tot = 0
+            with open("/proc/self/maps") as f:
+                for line in f:
+                    if "/dev/zero" in line:
+                        a, b = line.split()[0].split("-")
+                        tot += int(b, 16) - int(a, 16)
+            return tot / (1024 ** 2)
+        except Exception:
+            return -1.0
+
+    ring_mod.release_pinned_host_cache(run_gc=True)
+    base_mb = _dev_zero_mb()
+
+    # Simulate switching between 3 models with different slab sizes (worst case for CachingHostAllocator)
+    for dim in (1024, 1280, 1536):
+        blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(4)])
+        ring = StrataRingModuleList(blocks, device="cuda", enable_timing=False)
+        ref = weakref.ref(ring)
+        del blocks
+        del ring
+        # No reference cycle -> refcount must hit 0 and die immediately WITHOUT manual gc.collect()!
+        assert ref() is None, f"Reference cycle kept StrataRingModuleList alive (dim={dim})!"
+
+    after_mb = _dev_zero_mb()
+    if base_mb >= 0.0:
+        leaked_mb = after_mb - base_mb
+        assert leaked_mb < 32.0, f"Pinned host RAM leaked across model switches: +{leaked_mb:.1f} MB (/dev/zero)"
+    print(
+        f"PASS: test_pinned_host_ram_released_on_model_eviction "
+        f"(zero reference cycles; /dev/zero delta={after_mb - base_mb:+.1f} MB across 3 model switches)"
+    )
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -637,4 +747,6 @@ if __name__ == "__main__":
     test_aimdo_c_pointer_not_duplicated()
     test_vsa_block_patch_both_orderings()
     test_mid_step_interrupt_and_recovery()
+    test_comfy_kitchen_int8_convrot_live_scale_parity()
+    test_pinned_host_ram_released_on_model_eviction()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

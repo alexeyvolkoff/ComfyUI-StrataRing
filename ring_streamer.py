@@ -29,6 +29,7 @@ import dataclasses
 import gc
 import logging
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
@@ -36,6 +37,39 @@ import torch
 import torch.nn as nn
 
 logger = logging.getLogger("ComfyUI-StrataRing")
+
+_LIBC_MALLOC_TRIM: Optional[Callable[[int], int]] = None
+try:
+    import ctypes as _ctypes
+
+    _libc = _ctypes.CDLL("libc.so.6")
+    if hasattr(_libc, "malloc_trim"):
+        _LIBC_MALLOC_TRIM = _libc.malloc_trim
+except Exception:
+    pass
+
+
+def release_pinned_host_cache(run_gc: bool = True) -> None:
+    """Return freed `pin_memory=True` slabs from PyTorch's CachingHostAllocator back to the OS.
+
+    PyTorch caches `cudaHostAlloc` buffers by size bucket and never releases them on
+    `del tensor` or `torch.cuda.empty_cache()`. Flushing `_host_emptyCache()` prevents
+    40-128+ GB of unswappable pinned RAM from accumulating when switching models or
+    clearing ComfyUI's model cache.
+    """
+    if run_gc:
+        gc.collect()
+    if torch.cuda.is_available():
+        try:
+            if hasattr(torch._C, "_host_emptyCache"):
+                torch._C._host_emptyCache()
+        except Exception:
+            pass
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -133,7 +167,15 @@ def _set_nested_tensor(
                 old.requires_grad_(False)
             old.data = new_tensor
         else:
-            setattr(parent, leaf, nn.Parameter(new_tensor, requires_grad=False))
+            p = nn.Parameter(new_tensor, requires_grad=False)
+            if _is_quantized_tensor(new_tensor):
+                # `nn.Parameter(QuantizedTensor)` calls `aten.detach`, which in `comfy_kitchen`
+                # clones `_params` (scale, block_scale, s_channel, codebook) into standalone
+                # tensors detached from the GPU ring slab! Rebind `_qdata` and `_params`
+                # zero-copy onto the live slab views so every DMA updates scales too.
+                object.__setattr__(p, "_qdata", new_tensor._qdata)
+                object.__setattr__(p, "_params", new_tensor._params)
+            setattr(parent, leaf, p)
     else:
         parent._buffers[leaf] = new_tensor
 
@@ -293,14 +335,22 @@ class _RingBlockCallable:
     walkers safely treat StrataRing-managed blocks as a no-op.
     """
 
-    __slots__ = ("_ring", "_idx")
+    __slots__ = ("_ring_ref", "_idx")
 
     def __init__(self, ring: "StrataRingModuleList", idx: int):
-        self._ring = ring
+        # Weak reference breaks the `ring._proxies <-> _RingBlockCallable` cycle so
+        # evicted models release their pinned host slabs immediately when dropped.
+        self._ring_ref = weakref.ref(ring)
         self._idx = idx
 
+    def _get_ring(self) -> "StrataRingModuleList":
+        ring = object.__getattribute__(self, "_ring_ref")()
+        if ring is None:
+            raise RuntimeError("[StrataRing] Attempted to call block proxy after StrataRingModuleList was released.")
+        return ring
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return self._ring._exec_block(self._idx, args, kwargs)
+        return self._get_ring()._exec_block(object.__getattribute__(self, "_idx"), args, kwargs)
 
     def modules(self) -> Iterator[nn.Module]:
         return iter(())
@@ -312,7 +362,7 @@ class _RingBlockCallable:
         return iter(())
 
     def __getattr__(self, name: str) -> Any:
-        ring = object.__getattribute__(self, "_ring")
+        ring = self._get_ring()
         idx = object.__getattribute__(self, "_idx")
         # During active block execution (e.g. ComfyUI Model Sparse Attention / VSA calling
         # `block.attn`), always resolve to the live GPU slot (slot 0, slot 1, or resident)!
@@ -704,13 +754,28 @@ class StrataRingModuleList(nn.Module):
         self._initialized_events = False
 
     def release_all(self) -> None:
-        """Free both GPU VRAM slabs and pinned host slabs."""
+        """Free both GPU VRAM slabs and pinned host slabs, returning pinned RAM to the OS."""
         self.release_gpu()
         self._host_slabs = []
         self._layer_patch_fns.clear()
         self._quant_layer_patch_fns.clear()
         self._active_patch_fingerprint = None
-        gc.collect()
+        release_pinned_host_cache(run_gc=True)
+
+    def __del__(self) -> None:
+        try:
+            self._dev_slabs = []
+            self._resident_slabs.clear()
+            self._resident_blocks.clear()
+            self._host_slabs = []
+            self._layer_patch_fns.clear()
+            self._quant_layer_patch_fns.clear()
+        except Exception:
+            pass
+        try:
+            release_pinned_host_cache(run_gc=False)
+        except Exception:
+            pass
 
     def set_layer_patches(
         self,

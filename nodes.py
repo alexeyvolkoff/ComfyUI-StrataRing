@@ -12,7 +12,11 @@ from typing import Any, Callable, Optional
 import torch
 import torch.nn as nn
 
-from .ring_streamer import StrataRingModuleList, inspect_homogeneous_module_list
+from .ring_streamer import (
+    StrataRingModuleList,
+    inspect_homogeneous_module_list,
+    release_pinned_host_cache,
+)
 
 logger = logging.getLogger("ComfyUI-StrataRing")
 
@@ -90,6 +94,23 @@ def _rebind_upstream_block_patches(
     return rebound
 
 
+def _install_soft_empty_cache_host_flush(mm: Any) -> None:
+    """Idempotently hook ComfyUI's `soft_empty_cache()` so unloading models or clicking
+    'Free model and node cache' also flushes PyTorch's CachingHostAllocator (`_host_emptyCache`).
+    """
+    orig_fn = getattr(mm, "soft_empty_cache", None)
+    if orig_fn is None or getattr(orig_fn, "_strata_host_flush_wrapped", False):
+        return
+
+    def _wrapped_soft_empty_cache(*args: Any, **kwargs: Any) -> Any:
+        res = orig_fn(*args, **kwargs)
+        release_pinned_host_cache(run_gc=False)
+        return res
+
+    _wrapped_soft_empty_cache._strata_host_flush_wrapped = True  # type: ignore[attr-defined]
+    mm.soft_empty_cache = _wrapped_soft_empty_cache
+
+
 def _discover_or_attach_rings(
     dm: nn.Module,
     device: torch.device,
@@ -100,6 +121,10 @@ def _discover_or_attach_rings(
         # Verify rings are still attached on `dm`
         if all(getattr(dm, attr, None) is ring for attr, ring in cached.items()):
             return cached, {}
+
+    # Flush any previously evicted model's pinned slabs from PyTorch's CachingHostAllocator
+    # BEFORE allocating new pinned slabs for this model (prevents RAM accumulation on model switch).
+    release_pinned_host_cache(run_gc=True)
 
     rings: dict[str, StrataRingModuleList] = {}
     orig_id_to_proxy: dict[int, Any] = {}
@@ -500,12 +525,19 @@ def _install_post_text_refiner_offload(dm: nn.Module, patcher_ref: "weakref.Refe
         dm._strata_active_patcher_ref = patcher_ref
         return
 
-    orig_pte = dm.preprocess_text_embeds
+    # Use weakref + unbound class method to avoid creating a `dm -> closure -> dm` cycle
+    orig_pte_fn = getattr(type(dm), "preprocess_text_embeds", None)
+    if orig_pte_fn is None:
+        return
+    dm_ref = weakref.ref(dm)
     dm._strata_active_patcher_ref = patcher_ref
 
     def _pte_and_partially_unload(*args: Any, **kwargs: Any) -> Any:
-        out = orig_pte(*args, **kwargs)
-        p_ref = getattr(dm, "_strata_active_patcher_ref", None)
+        cur_dm = dm_ref()
+        if cur_dm is None:
+            return None
+        out = orig_pte_fn(cur_dm, *args, **kwargs)
+        p_ref = getattr(cur_dm, "_strata_active_patcher_ref", None)
         patcher = p_ref() if p_ref is not None else None
         if patcher is not None and getattr(patcher, "model_options", {}).get("_strata_min_vram_mode"):
             try:
@@ -628,6 +660,8 @@ class StrataRingOffload:
     ) -> tuple[Any]:
         import comfy.model_management as mm
         from comfy.patcher_extension import CallbacksMP
+
+        _install_soft_empty_cache_host_flush(mm)
 
         m = model.clone()
         dm = m.model.diffusion_model
@@ -754,6 +788,7 @@ class StrataRingOffload:
                 for ring in rings.values():
                     ring.set_layer_patches(None, {})
                     ring.release_gpu()
+                release_pinned_host_cache(run_gc=False)
             else:
                 for ring in rings.values():
                     ring.reset_stream_state()
@@ -762,6 +797,7 @@ class StrataRingOffload:
             for ring in rings.values():
                 ring.set_layer_patches(None, {})
                 ring.release_gpu()
+            release_pinned_host_cache(run_gc=False)
 
         # Replace any prior StrataRing callbacks cleanly on this clone
         for cb_type in (

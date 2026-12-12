@@ -126,16 +126,45 @@ Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16
 
 ---
 
+## Starter Workflows (`workflows/`)
+
+Drag and drop any of the ready-to-use workflows directly into ComfyUI:
+
+| Workflow | Model | Mode | Typical VRAM (12 GB GPU) |
+|---|---|---|---|
+| [`01_StrataRing_Krea2_BF16.json`](workflows/01_StrataRing_Krea2_BF16.json) | **Krea 2 Turbo BF16** (`26.28 GB`) | Text-to-Image (`1024x1280`, 8 steps) | `~3.0 GB` (`pure_ring_min_vram`) / `~7.5 GB` (`auto_hybrid`) |
+| [`02_StrataRing_MiniMaxH3_BF16_I2V.json`](workflows/02_StrataRing_MiniMaxH3_BF16_I2V.json) | **MiniMax H3 FL2VA BF16** (`40.2 GB`) + 8-step LoRA | Image-to-Video + native stereo audio (`1024x768`, 5s) | `~6.5 GB` (`pure_ring_min_vram`) |
+| [`03_StrataRing_MiniMaxH3_BF16_AudioGuide.json`](workflows/03_StrataRing_MiniMaxH3_BF16_AudioGuide.json) | **MiniMax H3 FL2VA BF16** + `MiniMaxH3AddGuide` | Audio-First lip-sync from pre-generated speech WAV (`LoadAudio`) | `~6.5 GB` (`pure_ring_min_vram`) |
+| [`04_StrataRing_ZImage_Turbo_BF16.json`](workflows/04_StrataRing_ZImage_Turbo_BF16.json) | **Z-Image-Turbo BF16** (`12.31 GB`) | Text-to-Image (`1024x1024`, 8 steps) | `~1.5 GB` (`pure_ring_min_vram`) / `~7.5 GB` (`auto_hybrid`) |
+
+---
+
 ## Requirements & Notes
 
-- **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12–24 GB models; 48–64 GB RAM for 26–40 GB BF16 models). Since `v0.1.3`, slabs are page-locked at their **exact size** via `cudaHostRegister` (avoiding PyTorch `CachingHostAllocator`'s power-of-two rounding that previously inflated pinned RAM by up to 1.5× on models like Qwen-Image, Krea 2, and MiniMax H3). Set `STRATARING_PIN_MODE=torch` to revert to legacy `pin_memory=True`.
+- **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12-24 GB models; 48-64 GB RAM for 26-40 GB BF16 models). Since `v0.1.3`, slabs are page-locked at their **exact size** via `cudaHostRegister` (avoiding PyTorch `CachingHostAllocator`'s power-of-two rounding that previously inflated pinned RAM by up to 1.5x on models like Qwen-Image, Krea 2, and MiniMax H3). Set `STRATARING_PIN_MODE=torch` to revert to legacy `pin_memory=True`.
 - **Zero-dependency core:** [`ring_streamer.py`](ring_streamer.py) has zero ComfyUI imports and can be reused directly in standalone PyTorch scripts.
+
+---
+
+## Enterprise & Multi-Tenant Licensing
+
+`ComfyUI-StrataRing` (single-worker local and personal inference) is and will remain free and open-source under **Apache-2.0**.
+
+If you run a **GPU cloud, inference API, or production media studio** and want to cut infrastructure costs by 50-80% at scale, **StrataRing Enterprise** is available under a commercial dual license:
+
+- **Multi-Tenant GPU Co-Location:** Because each streaming worker needs only ~2.5-3 GB of weight VRAM instead of 26-40 GB, a single 24-80 GB GPU (L40S, RTX 4090/5090, A100, H100) can serve multiple concurrent inference streams via CUDA streams / MPS / MIG.
+- **Zero-Copy Shared Pinned Weight Pool:** Share a single exact-size pinned host weight pool across parallel workers on the same host with zero RAM duplication and millisecond hot-swapping across checkpoints and client LoRAs.
+- **Cluster Parallelization & Commercial SLA:** Distributed batch/segment orchestration on commodity GPUs, custom kernel tuning, and direct engineering support.
+
+For enterprise, cloud provider, or multi-tenant licensing inquiries, contact **`enterprise@imagine.direct`**.
+
+---
 
 ## Credits & Inspiration
 
 - Inspired by [**Niko1221/Strata**](https://github.com/Niko1221/Strata) and its tiered streaming / lookahead memory philosophy.
-- Built and verified as part of the [**Direct**](https://github.com/alexeyvolkoff/direct) local AI ecosystem.
+- Built and verified as part of the [**Direct**](https://disk.direct) / [**imagine.direct**](https://imagine.direct) local AI ecosystem ([GitHub](https://github.com/alexeyvolkoff/direct)).
 
 ## License
 
-Apache-2.0
+Apache-2.0 (Community Edition). Commercial multi-tenant / enterprise licensing available via `enterprise@imagine.direct`.

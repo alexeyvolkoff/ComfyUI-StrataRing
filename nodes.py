@@ -149,7 +149,7 @@ def _discover_or_attach_rings(
             logger.info(
                 f"[StrataRing] Packed {type(dm).__name__}.{attr}{q_tag}: "
                 f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB pinned RAM "
-                f"[{dma_tag}{align_tag}] "
+                f"[{dma_tag}{align_tag}, {ring.pin_method}] "
                 f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM, packed in {ring.pack_s:.2f}s)",
             )
 
@@ -706,6 +706,7 @@ class StrataRingOffload:
         state: dict[str, Any] = {
             "t_start": 0.0,
             "patch_uuid": (m.patches_uuid, len(saved_patches)),
+            "cpu_streamed_loras": {},
         }
 
         def _prepare_rings(patcher: Any, device: Optional[torch.device] = None) -> None:
@@ -749,12 +750,25 @@ class StrataRingOffload:
                     enable_timing=bool(log_stats),
                 )
                 if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
+                    # Use a tighter GPU-resident LoRA threshold on 8 GB GPUs so activations keep headroom
                     max_lora_mb = 512.0
-                    compiled = (
-                        _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
-                        if saved_patches
-                        else {}
-                    )
+                    try:
+                        if dev.type == "cuda":
+                            total_vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+                            if total_vram_gb <= 9.5:
+                                max_lora_mb = 256.0
+                    except Exception:
+                        pass
+                    if saved_patches:
+                        prefix = f"diffusion_model.{attr}."
+                        patch_bytes = _estimate_patch_bytes(saved_patches, prefix)
+                        state["cpu_streamed_loras"][attr] = patch_bytes > int(max_lora_mb * 1024 * 1024)
+                        compiled = _compile_layer_patch_fns(
+                            attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb
+                        )
+                    else:
+                        state["cpu_streamed_loras"][attr] = False
+                        compiled = {}
                     ring.set_layer_patches(state["patch_uuid"], compiled)
 
         def _on_load(patcher: Any, device_to: Any, *args: Any, **kwargs: Any) -> None:
@@ -785,8 +799,12 @@ class StrataRingOffload:
                         )
             state["t_start"] = 0.0
             if free_vram_after_sampling:
-                for ring in rings.values():
-                    ring.set_layer_patches(None, {})
+                for attr, ring in rings.items():
+                    # Keep CPU-streamed LoRA patch tables warm across KSampler calls (0 MB VRAM,
+                    # avoids re-converting & re-pinning multi-GB LoRAs on every prompt in a batch).
+                    # GPU-resident LoRAs are still cleared here so VAE decode gets 100% of VRAM.
+                    if not state["cpu_streamed_loras"].get(attr, False):
+                        ring.set_layer_patches(None, {})
                     ring.release_gpu()
                 release_pinned_host_cache(run_gc=False)
             else:

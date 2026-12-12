@@ -28,6 +28,7 @@ from __future__ import annotations
 import dataclasses
 import gc
 import logging
+import os
 import time
 import weakref
 from dataclasses import dataclass
@@ -70,6 +71,81 @@ def release_pinned_host_cache(run_gc: bool = True) -> None:
             _LIBC_MALLOC_TRIM(0)
         except Exception:
             pass
+
+
+# How host slabs are page-locked (controlled by `STRATARING_PIN_MODE` env var):
+#   "register" (default): exact-size 4 KB page-aligned CPU allocation + `cudaHostRegister`.
+#            Avoids PyTorch CachingHostAllocator's power-of-two rounding (e.g. 324 MB -> 512 MB,
+#            680-828 MB -> 1 GiB), saving 30-50% pinned host RAM on 32-64 GB systems.
+#   "torch": legacy `torch.empty(..., pin_memory=True)` via PyTorch's CachingHostAllocator.
+_HOST_PAGE = 4096
+
+
+def _drain_cuda_last_error() -> None:
+    """Clear CUDA's per-thread last-error after a failed runtime call.
+
+    A failed `cudaHostRegister` leaves the error in CUDA's per-thread error state, which
+    the next PyTorch kernel-launch check would otherwise surface as an unrelated failure.
+    """
+    try:
+        cudart = torch.cuda.cudart()
+        if hasattr(cudart, "cudaGetLastError"):
+            cudart.cudaGetLastError()
+            return
+    except Exception:
+        pass
+    try:
+        torch.zeros(1, device="cuda").add_(1)
+        torch.cuda.synchronize()
+    except Exception:
+        pass
+
+
+def _alloc_registered_host_slab(nbytes: int) -> Optional[tuple[torch.Tensor, torch.Tensor, int]]:
+    """Allocate an exact-size, 4 KB page-aligned host slab and page-lock it with `cudaHostRegister`.
+
+    Returns `(base, slab, ptr)` where `slab` is a 4 KB-aligned view into `base`, or `None`
+    if registration fails (the CPU allocation is immediately discarded in that case).
+    """
+    base = torch.empty(nbytes + _HOST_PAGE, dtype=torch.uint8)
+    off = (-base.data_ptr()) % _HOST_PAGE
+    slab = base.narrow(0, off, nbytes)
+    ptr = slab.data_ptr()
+    try:
+        rc = torch.cuda.cudart().cudaHostRegister(ptr, nbytes, 0)
+        ok = int(rc) == 0
+    except Exception:
+        ok = False
+    if not ok:
+        _drain_cuda_last_error()
+        return None
+    return base, slab, ptr
+
+
+def _unregister_host_slabs(ptrs: list[int], bases: list[torch.Tensor]) -> None:
+    """Unpin `cudaHostRegister`'d slabs, THEN release the base tensors keeping their memory alive.
+
+    Unregistering before freeing is mandatory: CUDA must release its page-lock before the
+    CPU allocator can `munmap` or reuse the pages. Any views previously handed out (e.g. via
+    `state_dict()`) remain valid as ordinary pageable RAM.
+    """
+    if ptrs:
+        try:
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                try:
+                    torch.cuda.synchronize()
+                except Exception:
+                    pass
+            cudart = torch.cuda.cudart()
+            for p in ptrs:
+                try:
+                    cudart.cudaHostUnregister(p)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    ptrs.clear()
+    bases.clear()
 
 
 @dataclass(frozen=True)
@@ -420,15 +496,37 @@ class StrataRingModuleList(nn.Module):
             pass
 
         t0 = time.perf_counter()
+        pin_mode = os.environ.get("STRATARING_PIN_MODE", "register").strip().lower()
         pin_host = True
+        use_register = (pin_mode == "register") and torch.cuda.is_available()
         self._host_slabs: list[torch.Tensor] = []
         self._slot_templates: list[nn.Module] = []
+        # `cudaHostRegister` bookkeeping: registered pointers + owning base tensors.
+        # Finalizer guarantees unregister-before-free on both `release_all()` and GC.
+        self._reg_ptrs: list[int] = []
+        self._reg_bases: list[torch.Tensor] = []
+        self._pin_finalizer = weakref.finalize(self, _unregister_host_slabs, self._reg_ptrs, self._reg_bases)
+        self._pin_finalizer.atexit = False  # OS unpins automatically on process exit
         for i in range(self._n_layers):
             blk = orig_blocks[i]
             p_map = dict(blk.named_parameters())
             b_map = dict(blk.named_buffers())
             slab = None
-            if pin_host:
+            if pin_host and use_register:
+                got = _alloc_registered_host_slab(self.slab_bytes)
+                if got is not None:
+                    base, slab, ptr = got
+                    self._reg_bases.append(base)
+                    self._reg_ptrs.append(ptr)
+                    del base
+                else:
+                    use_register = False
+                    logger.warning(
+                        "[StrataRing] cudaHostRegister failed at block %d/%d; falling back to "
+                        "torch pin_memory (rounded up to a power of two) for the remaining blocks",
+                        i, self._n_layers,
+                    )
+            if pin_host and slab is None:
                 try:
                     slab = torch.empty(self.slab_bytes, dtype=torch.uint8, pin_memory=True)
                 except RuntimeError as exc:
@@ -466,8 +564,24 @@ class StrataRingModuleList(nn.Module):
                 if _libc_trim is not None:
                     _libc_trim(0)
         self.pack_s: float = time.perf_counter() - t0
-        self.is_pinned_dma: bool = bool(self._host_slabs) and all(s.is_pinned() for s in self._host_slabs)
+        # Note: PyTorch 2.13's `Tensor.is_pinned()` only checks its own CachingHostAllocator
+        # metadata and returns False for `cudaHostRegister`'d buffers even though CUDA reports
+        # `cudaMemoryTypeHost` and runs full hardware async DMA. Treat successfully registered
+        # pointers as pinned DMA alongside `Tensor.is_pinned()`.
+        reg_ptr_set = set(self._reg_ptrs)
+        self.is_pinned_dma: bool = bool(self._host_slabs) and all(
+            (s.data_ptr() in reg_ptr_set) or s.is_pinned() for s in self._host_slabs
+        )
         self.is_page_aligned: bool = bool(self._host_slabs and (self._host_slabs[0].data_ptr() % 4096 == 0))
+        n_reg = len(self._reg_ptrs)
+        if not self.is_pinned_dma:
+            self.pin_method: str = "pageable" if n_reg == 0 else f"mixed: {n_reg} registered, rest pageable"
+        elif n_reg == self._n_layers:
+            self.pin_method = "cudaHostRegister"
+        elif n_reg == 0:
+            self.pin_method = "pin_memory"
+        else:
+            self.pin_method = f"mixed: {n_reg} cudaHostRegister / {self._n_layers - n_reg} pin_memory"
         if _libc_trim is not None:
             _libc_trim(0)
 
@@ -757,6 +871,7 @@ class StrataRingModuleList(nn.Module):
         """Free both GPU VRAM slabs and pinned host slabs, returning pinned RAM to the OS."""
         self.release_gpu()
         self._host_slabs = []
+        self._pin_finalizer()  # unregister cudaHostRegister'ed slabs before freeing backing tensors
         self._layer_patch_fns.clear()
         self._quant_layer_patch_fns.clear()
         self._active_patch_fingerprint = None

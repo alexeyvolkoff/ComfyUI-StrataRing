@@ -128,7 +128,7 @@ Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16
 
 ## Requirements & Notes
 
-- **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12–24 GB models; 48–64 GB RAM recommended for 26 GB Krea 2 BF16).
+- **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12–24 GB models; 48–64 GB RAM for 26–40 GB BF16 models). Since `v0.1.3`, slabs are page-locked at their **exact size** via `cudaHostRegister` (avoiding PyTorch `CachingHostAllocator`'s power-of-two rounding that previously inflated pinned RAM by up to 1.5× on models like Qwen-Image, Krea 2, and MiniMax H3). Set `STRATARING_PIN_MODE=torch` to revert to legacy `pin_memory=True`.
 - **Zero-dependency core:** [`ring_streamer.py`](ring_streamer.py) has zero ComfyUI imports and can be reused directly in standalone PyTorch scripts.
 
 ## Credits & Inspiration

@@ -373,9 +373,14 @@ def test_pinned_alloc_failure_falls_back_to_pageable() -> None:
                 raise RuntimeError("CUDA error: out of memory (simulated cudaHostAlloc failure)")
         return real_empty(*args, **kwargs)
 
+    import gc
+    import os
+    from unittest.mock import patch
+
     torch.empty = _flaky_empty
     try:
-        ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device=device, enable_timing=False)
+        with patch.dict(os.environ, {"STRATARING_PIN_MODE": "torch"}):
+            ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device=device, enable_timing=False)
     finally:
         torch.empty = real_empty
 
@@ -735,6 +740,116 @@ def test_pinned_host_ram_released_on_model_eviction() -> None:
     )
 
 
+def test_cuda_host_register_exact_pin_and_lifecycle() -> None:
+    """Verify exact-size cudaHostRegister pinning, PyTorch 2.13 is_pinned() compat, fallback, and unregister lifecycle."""
+    import gc
+    import os
+    from unittest.mock import patch
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # 1. Mocked cudart: exact size, 4 KB alignment, unregister-once on release_all & GC, PyTorch 2.13 is_pinned()=False
+    registered: list[tuple[int, int, int]] = []
+    unregistered: list[int] = []
+
+    class _FakeCudart:
+        def cudaHostRegister(self, ptr: int, nbytes: int, flags: int) -> int:
+            registered.append((ptr, nbytes, flags))
+            return 0
+
+        def cudaHostUnregister(self, ptr: int) -> int:
+            unregistered.append(ptr)
+            return 0
+
+        def cudaGetLastError(self) -> int:
+            return 0
+
+    with patch.dict(os.environ, {"STRATARING_PIN_MODE": "register"}):
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            with patch.object(torch.cuda, "cudart", return_value=_FakeCudart()):
+                with patch.object(torch.Tensor, "is_pinned", return_value=False):
+                    blocks = nn.ModuleList([_ToyBlock(64) for _ in range(4)])
+                    ring = StrataRingModuleList(blocks, device=device, enable_timing=False)
+                    assert len(registered) == 4, f"Expected 4 registered slabs, got {len(registered)}"
+                    assert all(ptr % 4096 == 0 for ptr, _, _ in registered), "Slabs must be 4 KB aligned"
+                    assert all(sz == ring.slab_bytes for _, sz, _ in registered), "Slabs must register exact slab_bytes"
+                    assert ring.is_pinned_dma is True, "Registered slabs must report is_pinned_dma=True even on PyTorch 2.13"
+                    assert ring.pin_method == "cudaHostRegister", f"Unexpected pin_method: {ring.pin_method}"
+                    ring.release_all()
+                    assert len(unregistered) == 4, f"Expected 4 unregisters on release_all, got {len(unregistered)}"
+                    ring.release_all()
+                    assert len(unregistered) == 4, "Second release_all must not double-unregister"
+
+                    # GC-driven unregister without explicit release_all()
+                    registered.clear()
+                    unregistered.clear()
+                    blocks2 = nn.ModuleList([_ToyBlock(64) for _ in range(4)])
+                    ring2 = StrataRingModuleList(blocks2, device=device, enable_timing=False)
+                    assert len(registered) == 4
+                    del ring2
+                    gc.collect()
+                    assert len(unregistered) == 4, f"Expected 4 unregisters on GC, got {len(unregistered)}"
+
+    # 2. Failure mid-way falls back cleanly to torch pin_memory (or pageable on CPU)
+    fail_calls = {"n": 0}
+    unregistered.clear()
+
+    class _FailAt2Cudart:
+        def cudaHostRegister(self, ptr: int, nbytes: int, flags: int) -> int:
+            fail_calls["n"] += 1
+            return 0 if fail_calls["n"] <= 2 else 2  # cudaErrorMemoryAllocation at block 2
+
+        def cudaHostUnregister(self, ptr: int) -> int:
+            unregistered.append(ptr)
+            return 0
+
+        def cudaGetLastError(self) -> int:
+            return 0
+
+    with patch.dict(os.environ, {"STRATARING_PIN_MODE": "register"}):
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            with patch.object(torch.cuda, "cudart", return_value=_FailAt2Cudart()):
+                blocks3 = nn.ModuleList([_ToyBlock(64) for _ in range(4)])
+                ring3 = StrataRingModuleList(blocks3, device=device, enable_timing=False)
+                assert len(ring3._reg_ptrs) == 2
+                assert "mixed:" in ring3.pin_method
+                ring3.release_all()
+                assert len(unregistered) == 2
+
+    # 3. STRATARING_PIN_MODE=torch skips cudaHostRegister completely
+    with patch.dict(os.environ, {"STRATARING_PIN_MODE": "torch"}):
+        blocks4 = nn.ModuleList([_ToyBlock(64) for _ in range(4)])
+        ring4 = StrataRingModuleList(blocks4, device=device, enable_timing=False)
+        assert len(ring4._reg_ptrs) == 0
+        if torch.cuda.is_available():
+            assert ring4.pin_method == "pin_memory"
+        ring4.release_all()
+
+    # 4. Real CUDA end-to-end parity under default cudaHostRegister mode
+    if torch.cuda.is_available():
+        with patch.dict(os.environ, {"STRATARING_PIN_MODE": "register"}):
+            torch.manual_seed(99)
+            ref_blocks = nn.ModuleList([_ToyBlock(128).to(dtype=torch.bfloat16) for _ in range(6)])
+            x = torch.randn(2, 16, 128, dtype=torch.bfloat16, device=device)
+            with torch.inference_mode():
+                ref_y = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
+            ring_live = StrataRingModuleList(copy.deepcopy(ref_blocks), device=device, enable_timing=True)
+            assert ring_live.is_pinned_dma is True
+            assert ring_live.is_page_aligned is True
+            assert ring_live.pin_method == "cudaHostRegister"
+            ring_live.ensure_gpu_ready(device=device, cache_vram_gb=0.0, enable_timing=True)
+            with torch.inference_mode():
+                y = x
+                for _ in range(2):
+                    for b in ring_live:
+                        y = b(y)
+            diff = (y - ref_y).abs().max().item()
+            assert diff == 0.0, f"Expected bit-exact parity under cudaHostRegister, got {diff}"
+            ring_live.release_all()
+
+    print("PASS: test_cuda_host_register_exact_pin_and_lifecycle (mocked + real CUDA bit-exact)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -749,4 +864,5 @@ if __name__ == "__main__":
     test_mid_step_interrupt_and_recovery()
     test_comfy_kitchen_int8_convrot_live_scale_parity()
     test_pinned_host_ram_released_on_model_eviction()
+    test_cuda_host_register_exact_pin_and_lifecycle()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

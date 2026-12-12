@@ -163,6 +163,7 @@ For enterprise, cloud provider, or multi-tenant licensing inquiries, contact **`
 ## Credits & Inspiration
 
 - Inspired by [**Niko1221/Strata**](https://github.com/Niko1221/Strata) and its tiered streaming / lookahead memory philosophy.
+- Benchmark & demo character LoRA [**Kate/Krea2**](https://civitai.com/models/3018360) by [**Yusha_**](https://civitai.com/user/Yusha_). We just love her.
 - Built and verified as part of the [**Direct**](https://disk.direct) / [**imagine.direct**](https://imagine.direct) local AI ecosystem ([GitHub](https://github.com/alexeyvolkoff/direct)).
 
 ## License

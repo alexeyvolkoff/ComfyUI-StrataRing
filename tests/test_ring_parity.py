@@ -373,7 +373,6 @@ def test_pinned_alloc_failure_falls_back_to_pageable() -> None:
                 raise RuntimeError("CUDA error: out of memory (simulated cudaHostAlloc failure)")
         return real_empty(*args, **kwargs)
 
-    import gc
     import os
     from unittest.mock import patch
 

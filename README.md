@@ -143,7 +143,7 @@ Drag and drop any of the ready-to-use workflows directly into ComfyUI:
 
 Run full 26-40 GB BF16 models on affordable **12-16 GB cloud GPUs** (`>=64 GB` host RAM, `>=10 GB/s` PCIe) instead of 80 GB datacenter cards. All cloud presets download strictly official SFW `Comfy-Org` open weights (`STRATARING_PRESET=krea2|zimage|minimax_h3|all|none`).
 
-- **Vast.ai (`vastai/comfy:latest`):** set `PROVISIONING_SCRIPT=https://raw.githubusercontent.com/alexeyvolkoff/ComfyUI-StrataRing/main/deploy/vast_provision.sh` and `STRATARING_PRESET=krea2`.
+- **Vast.ai (1-Click Template):** [Launch ComfyUI + StrataRing on Vast.ai](https://cloud.vast.ai/create/?template_id=716252ccb1c0cbafc79d89f0e2577c43) (`vastai/comfy` + `vast_provision.sh`, `STRATARING_PRESET=krea2`). Verified live on a `$0.109/hr` **RTX 3060 12 GB** (64 GB RAM, PCIe 23 GB/s): ~90s cold setup + 35.5 GB model download, `50.3s` per `1024x1280` 8-step Krea 2 BF16 render (`1,656 MB` ring VRAM, `85.5%` DMA hidden).
 - **RunPod / Docker:** use `ghcr.io/alexeyvolkoff/comfyui-strataring:latest` with HTTP port `8188`, `/workspace` volume (`80+ GB`), and `STRATARING_PRESET=krea2`.
 
 Full setup parameters and recommended host filters are in [`deploy/README.md`](deploy/README.md).

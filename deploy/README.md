@@ -22,7 +22,9 @@ Set the environment variable `STRATARING_PRESET` (comma-separated values are sup
 
 ## Option 1: Vast.ai Template (`vastai/comfy` + Provisioning Script)
 
-Using Vast.ai's official `vastai/comfy` base image gives fast cold boots and zero custom image maintenance.
+**1-Click Template Link:** [Open ComfyUI + StrataRing on Vast.ai](https://cloud.vast.ai/create/?template_id=716252ccb1c0cbafc79d89f0e2577c43)
+
+Using Vast.ai's official `vastai/comfy` base image gives fast cold boots and zero custom image maintenance. Verified end-to-end on a `$0.109/hr` **RTX 3060 12 GB** (`64 GB` RAM, `23.4 GB/s` PCIe): `<90s` cold provisioning + 35.5 GB download, `50.3s` per warm `1024x1280` 8-step Krea 2 BF16 render (`1,656 MB` ring VRAM, `85.5%` DMA hidden).
 
 ### Template Settings
 - **Docker Image:** `vastai/comfy:latest`

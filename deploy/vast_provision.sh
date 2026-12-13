@@ -18,6 +18,8 @@ STRATARING_REPO="${STRATARING_REPO:-https://github.com/alexeyvolkoff/ComfyUI-Str
 STRATARING_BRANCH="${STRATARING_BRANCH:-main}"
 STRATARING_PRESET="${STRATARING_PRESET:-krea2}"
 STRATARING_UPDATE_COMFY="${STRATARING_UPDATE_COMFY:-1}"
+DIRECT_RENDER_NODE="${DIRECT_RENDER_NODE:-0}"
+DIRECT_NODE_NAME="${DIRECT_NODE_NAME:-Vast-GPU-Render}"
 
 # 1. Detect workspace, ComfyUI directory, and Python venv used by vastai/comfy
 WORKSPACE="${WORKSPACE:-/workspace}"
@@ -101,6 +103,107 @@ export HF_HUB_ENABLE_HF_TRANSFER=1
 "${PY}" "${NODE_DIR}/deploy/download_models.py" \
     --models-dir "${COMFY_DIR}/models" \
     --preset "${STRATARING_PRESET}"
+
+# 7. Optional Direct P2P Render Node (imagine.direct BYO-GPU by LinkID)
+if [ "${DIRECT_RENDER_NODE}" = "1" ]; then
+    echo "[StrataRing] Setting up headless Direct P2P Render Node (onmydisk)..."
+    OMD_PERSIST="${WORKSPACE}/onmydisk_config"
+    mkdir -p "${OMD_PERSIST}"
+
+    if ! command -v onmydisk >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq || true
+        wget -q -O /tmp/onmydisk-connector-amd64.deb \
+            "https://forge.disk.direct/repo/OnMyDisk/Connector/onmydisk-connector-amd64.deb"
+        apt-get install -y -qq --no-install-recommends /tmp/onmydisk-connector-amd64.deb || \
+            (dpkg -i /tmp/onmydisk-connector-amd64.deb && apt-get install -f -y -qq --no-install-recommends)
+        rm -f /tmp/onmydisk-connector-amd64.deb
+    fi
+
+    # Persist /etc/onmydisk in /workspace/onmydisk_config so LinkID (device.id) and SSL certs
+    # stay identical across Vast.ai stop/start and idle sleep cycles.
+    if [ ! -L /etc/onmydisk ]; then
+        if [ -d /etc/onmydisk ]; then
+            cp -rn /etc/onmydisk/. "${OMD_PERSIST}/" 2>/dev/null || true
+            rm -rf /etc/onmydisk
+        fi
+        ln -s "${OMD_PERSIST}" /etc/onmydisk
+    fi
+
+    python3 - <<'PY'
+import configparser, os, pathlib
+
+conf_path = pathlib.Path("/etc/onmydisk/onmydisk.conf")
+cp = configparser.ConfigParser(interpolation=None)
+cp.optionxform = str
+if conf_path.exists():
+    cp.read(conf_path)
+if "Network" not in cp:
+    cp["Network"] = {}
+cp["Network"]["host"] = "disk.direct"
+cp["Network"]["port"] = "9020"
+cp["Network"]["connect"] = "true"
+cp["Network"]["CA"] = "ssl/rootCA.crt"
+cp["Network"]["Cert"] = "ssl/user.crt"
+cp["Network"]["pKey"] = "ssl/user.key"
+cp["Network"]["pKeyPass"] = "'onmydisk'"
+cp["Network"]["TreatSslErrorsAsWarnings"] = "true"
+
+if "Settings" not in cp:
+    cp["Settings"] = {}
+cp["Settings"]["server"] = "disk.direct"
+cp["Settings"]["port"] = "9020"
+cp["Settings"]["GuestPairing"] = "true"
+cp["Settings"]["hostname"] = os.environ.get("DIRECT_NODE_NAME", "Vast-GPU-Render")
+cp["Settings"]["updateSamba"] = "false"
+cp["Settings"]["sitesEnabled"] = "false"
+cp["Settings"]["automount"] = "false"
+cp["Settings"]["autoreindex"] = "false"
+cp["Settings"]["localAI"] = "false"
+cp["Settings"]["localSearch"] = "false"
+
+with conf_path.open("w") as f:
+    cp.write(f, space_around_delimiters=False)
+PY
+
+    # Launch headless onmydisk in a detached respawn loop so it stays running after provisioning exits
+    pkill -f "/usr/bin/onmydisk" 2>/dev/null || true
+    cat > /usr/local/bin/run-direct-render-node.sh <<'EOF'
+#!/usr/bin/env bash
+while true; do
+    /usr/bin/onmydisk >> /var/log/onmydisk-render.log 2>&1
+    sleep 2
+done
+EOF
+    chmod +x /usr/local/bin/run-direct-render-node.sh
+    nohup /usr/local/bin/run-direct-render-node.sh >/dev/null 2>&1 &
+
+    LINK_ID=""
+    for _ in $(seq 1 25); do
+        if [ -s /etc/onmydisk/device.id ]; then
+            LINK_ID="$(tr -d '[:space:]' < /etc/onmydisk/device.id)"
+            [ -n "${LINK_ID}" ] && break
+        fi
+        sleep 1
+    done
+
+    if [ -n "${LINK_ID}" ]; then
+        {
+            echo "LINK_ID=${LINK_ID}"
+            echo "STUDIO_URL=https://imagine.direct/?render_node=${LINK_ID}"
+        } > "${WORKSPACE}/DIRECT_RENDER_LINK.txt"
+        echo ""
+        echo "======================================================================"
+        echo "  imagine.direct GPU Render Node READY!"
+        echo "  Render Node LinkID : ${LINK_ID}"
+        echo "  1-Click Connect    : https://imagine.direct/?render_node=${LINK_ID}"
+        echo "  (Saved to ${WORKSPACE}/DIRECT_RENDER_LINK.txt)"
+        echo "======================================================================"
+        echo ""
+    else
+        echo "[StrataRing] WARNING: onmydisk started; check /var/log/onmydisk-render.log for LinkID"
+    fi
+fi
 
 echo "======================================================================"
 echo "  StrataRing provisioning complete!"

@@ -139,6 +139,17 @@ Drag and drop any of the ready-to-use workflows directly into ComfyUI:
 
 ---
 
+## Cloud GPU Templates (Vast.ai & RunPod)
+
+Run full 26-40 GB BF16 models on affordable **12-16 GB cloud GPUs** (`>=64 GB` host RAM, `>=10 GB/s` PCIe) instead of 80 GB datacenter cards. All cloud presets download strictly official SFW `Comfy-Org` open weights (`STRATARING_PRESET=krea2|zimage|minimax_h3|all|none`).
+
+- **Vast.ai (`vastai/comfy:latest`):** set `PROVISIONING_SCRIPT=https://raw.githubusercontent.com/alexeyvolkoff/ComfyUI-StrataRing/main/deploy/vast_provision.sh` and `STRATARING_PRESET=krea2`.
+- **RunPod / Docker:** use `ghcr.io/alexeyvolkoff/comfyui-strataring:latest` with HTTP port `8188`, `/workspace` volume (`80+ GB`), and `STRATARING_PRESET=krea2`.
+
+Full setup parameters and recommended host filters are in [`deploy/README.md`](deploy/README.md).
+
+---
+
 ## Requirements & Notes
 
 - **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12-24 GB models; 48-64 GB RAM for 26-40 GB BF16 models). Since `v0.1.3`, slabs are page-locked at their **exact size** via `cudaHostRegister` (avoiding PyTorch `CachingHostAllocator`'s power-of-two rounding that previously inflated pinned RAM by up to 1.5x on models like Qwen-Image, Krea 2, and MiniMax H3). Set `STRATARING_PIN_MODE=torch` to revert to legacy `pin_memory=True`.

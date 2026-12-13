@@ -65,7 +65,7 @@
         "Node name for S&R": "CLIPLoader"
       },
       "widgets_values": [
-        "qwen_3_vl_4b.safetensors",
+        "qwen3vl_4b_bf16.safetensors",
         "krea2",
         "default"
       ]
@@ -99,7 +99,7 @@
         "Node name for S&R": "VAELoader"
       },
       "widgets_values": [
-        "ae.safetensors"
+        "qwen_image_vae.safetensors"
       ]
     },
     {

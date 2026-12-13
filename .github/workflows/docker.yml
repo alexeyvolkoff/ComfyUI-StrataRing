@@ -2,6 +2,14 @@ name: Build & Publish StrataRing Cloud Image (GHCR)
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "deploy/**"
+      - "workflows/**"
+      - "nodes.py"
+      - "ring_streamer.py"
+      - ".github/workflows/docker.yml"
     tags:
       - "v*"
   workflow_dispatch:

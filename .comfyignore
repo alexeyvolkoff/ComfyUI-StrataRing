@@ -1,0 +1,7 @@
+# Exclude non-runtime repo directories from ComfyUI Registry package (node.zip)
+deploy/
+tests/
+.github/
+assets/
+.ruff_cache/
+.pytest_cache/

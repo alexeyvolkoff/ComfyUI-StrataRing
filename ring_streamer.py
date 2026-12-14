@@ -646,6 +646,7 @@ class StrataRingModuleList(nn.Module):
         self._active_patch_fingerprint: Any = None
         self._layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]]] = {}
         self._quant_layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
+        self._warned_no_cast_hook: bool = False
         self._resident_patched_fingerprint: Any = None
 
         # Runtime execution / interrupt / telemetry state
@@ -892,6 +893,22 @@ class StrataRingModuleList(nn.Module):
         except Exception:
             pass
 
+    def _supports_cast_hook(self, name: str) -> bool:
+        """True if the parameter's module is a ComfyUI cast op with weight/bias_function lists."""
+        if not self._slot_templates:
+            return False
+        try:
+            parent, leaf = _get_parent_and_leaf(self._slot_templates[0], name)
+        except AttributeError:
+            return False
+        if leaf == "weight":
+            attr = "weight_function"
+        elif leaf == "bias":
+            attr = "bias_function"
+        else:
+            return False
+        return isinstance(getattr(parent, attr, None), list) and hasattr(parent, "comfy_cast_weights")
+
     def set_layer_patches(
         self,
         fingerprint: Any,
@@ -908,12 +925,29 @@ class StrataRingModuleList(nn.Module):
 
         resolved: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]]] = {}
         resolved_quant: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
+        n_runtime = 0
         for idx, items in layer_patch_fns.items():
             resolved_items: list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]] = []
             resolved_q_items: list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]] = []
             for param_name, fn in items:
                 entry = self._entry_by_name.get(param_name)
                 if entry is None:
+                    continue
+                runtime_fn = getattr(fn, "_strata_runtime", None)
+                if runtime_fn is not None and entry.quant is None:
+                    # Plain FP8: apply at cast time if the layer exposes ComfyUI's weight/bias_function hook.
+                    if self._supports_cast_hook(entry.name):
+                        resolved_q_items.append((entry, runtime_fn))
+                        n_runtime += 1
+                        continue
+                    if not self._warned_no_cast_hook:
+                        self._warned_no_cast_hook = True
+                        logger.warning(
+                            "[StrataRing] Layer %s has no ComfyUI weight_function hook; baking LoRA into FP8 "
+                            "with stochastic rounding instead (may add grain).",
+                            entry.name,
+                        )
+                    resolved_items.append((entry, fn))
                     continue
                 if entry.quant is not None:
                     def _make_qwrap(inner_fn: Callable[[torch.Tensor], None]) -> Callable[[torch.Tensor], torch.Tensor]:
@@ -932,6 +966,12 @@ class StrataRingModuleList(nn.Module):
 
         self._layer_patch_fns = resolved
         self._quant_layer_patch_fns = resolved_quant
+        if n_runtime and fingerprint != self._active_patch_fingerprint:
+            logger.info(
+                "[StrataRing] Plain FP8 + LoRA: %d weights patched at runtime in compute dtype "
+                "(FP8 base untouched, no re-rounding)",
+                n_runtime,
+            )
         self._active_patch_fingerprint = fingerprint
         # Invalidate any already-prefetched streamed slot so it gets freshly patched
         self._slot_loaded_idx = [-1] * len(self._slot_loaded_idx)

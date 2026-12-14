@@ -450,6 +450,156 @@ def test_plain_fp8_lora_matches_comfy_patch_weight() -> None:
     print("PASS: test_plain_fp8_lora_matches_comfy_patch_weight (e4m3fn + e5m2)")
 
 
+def test_plain_fp8_runtime_lora_no_reround() -> None:
+    """Plain FP8 weights with ComfyUI cast ops apply LoRA at cast time in compute dtype
+    (no FP8 re-rounding), keep GPU/host FP8 slabs bit-identical, clean up weight_function,
+    fall back to bake for non-cast modules, and honor STRATARING_FP8_LORA=bake."""
+    import os
+    from unittest.mock import patch
+
+    sys.path.insert(0, str(REPO_ROOT.parent.parent))  # ComfyUI root when run from custom_nodes/
+    try:
+        import comfy.model_management
+        from comfy.weight_adapter.lora import LoRAAdapter
+    except ImportError:
+        print("SKIP: test_plain_fp8_runtime_lora_no_reround (comfy package not on PYTHONPATH)")
+        return
+
+    nodes_mod = import_module("ComfyUI-StrataRing.nodes")
+
+    class _CastLinear(nn.Module):
+        """Minimal mirror of ComfyUI's CastWeightBiasOp Linear."""
+
+        def __init__(self, in_f: int, out_f: int, fp8_dtype: torch.dtype):
+            super().__init__()
+            self.weight = nn.Parameter((torch.randn(out_f, in_f) * 0.05).to(fp8_dtype), requires_grad=False)
+            self.bias = nn.Parameter(torch.zeros(out_f, dtype=torch.bfloat16), requires_grad=False)
+            self.comfy_cast_weights = True
+            self.weight_function: list = []
+            self.bias_function: list = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            w = self.weight.to(dtype=x.dtype, copy=True)
+            for fn in self.weight_function:
+                w = fn(w)
+            b = self.bias.to(dtype=x.dtype, copy=bool(self.bias_function))
+            for fn in self.bias_function:
+                b = fn(b)
+            return torch.nn.functional.linear(x, w, b)
+
+    class _FP8CastBlock(nn.Module):
+        def __init__(self, dim: int, fp8_dtype: torch.dtype):
+            super().__init__()
+            self.fc1 = _CastLinear(dim, dim * 2, fp8_dtype)
+            self.fc2 = _CastLinear(dim * 2, dim, fp8_dtype)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.fc2(torch.nn.functional.silu(self.fc1(x)))
+
+    class _NonCastFP8Block(nn.Module):
+        def __init__(self, dim: int, fp8_dtype: torch.dtype):
+            super().__init__()
+            self.fc1 = nn.Linear(dim, dim, bias=False)
+            self.fc1.weight = nn.Parameter((torch.randn(dim, dim) * 0.05).to(fp8_dtype), requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.linear(x, self.fc1.weight.to(x.dtype))
+
+    torch.manual_seed(2026)
+    device = torch.device("cuda")
+    compute_dtype = comfy.model_management.lora_compute_dtype(device)
+    n_layers, dim = 4, 128
+    x = torch.randn(2, 8, dim, device=device, dtype=torch.bfloat16)
+
+    for fp8 in (torch.float8_e4m3fn, torch.float8_e5m2):
+        blocks = nn.ModuleList([_FP8CastBlock(dim, fp8) for _ in range(n_layers)])
+        raw_patches = {}
+        ref_blocks = copy.deepcopy(blocks).to(device)
+        for i in range(n_layers):
+            up = torch.randn(dim * 2, 16, dtype=torch.bfloat16) * 0.04
+            down = torch.randn(16, dim, dtype=torch.bfloat16) * 0.04
+            alpha = 16.0
+            strength = 0.75
+            patch_item = (strength, LoRAAdapter(set(), (up, down, alpha, None, None, None)), 1.0, None, None)
+            raw_patches[f"diffusion_model.blocks.{i}.fc1.weight"] = [patch_item]
+            # Exact reference: cast FP8 -> compute_dtype, add LoRA delta in compute_dtype, cast to x.dtype (no FP8 re-rounding!)
+            up_g = up.to(device=device, dtype=compute_dtype)
+            down_g = down.to(device=device, dtype=compute_dtype)
+            eff_scale = strength * (alpha / 16.0)
+
+            def _make_ref_wf(u: torch.Tensor, d: torch.Tensor, s: float):
+                def _wf(w: torch.Tensor) -> torch.Tensor:
+                    tmp = w.to(compute_dtype)
+                    tmp.addmm_(u, d, beta=1.0, alpha=s)
+                    return tmp.to(w.dtype)
+                return _wf
+
+            ref_blocks[i].fc1.weight_function = [_make_ref_wf(up_g, down_g, eff_scale)]
+
+        with torch.inference_mode():
+            y_ref = _run_reference(ref_blocks, x, steps=2)
+
+        ring = StrataRingModuleList(copy.deepcopy(blocks), device=device, enable_timing=False)
+        compiled = nodes_mod._compile_layer_patch_fns("blocks", ring, raw_patches, device)
+        assert all(hasattr(fn, "_strata_runtime") for items in compiled.values() for _, fn in items)
+
+        ring.set_layer_patches("fp8_runtime_v1", compiled)
+        assert not ring._layer_patch_fns, "Expected plain FP8 cast-op LoRAs to route to runtime hooks, not bake"
+        assert len(ring._quant_layer_patch_fns) == n_layers
+
+        # Snapshot original FP8 host bytes to assert zero mutation on both resident & streamed slabs
+        orig_host_bytes = [s.clone() for s in ring._host_slabs]
+
+        for num_res in (0, 2):
+            cache_gb = (num_res * ring.slab_bytes + 4096) / (1024 ** 3) if num_res > 0 else 0.0
+            ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb)
+            with torch.inference_mode():
+                h = x
+                for _ in range(2):
+                    for blk in ring:
+                        h = blk(h)
+            max_diff = (h - y_ref).abs().max().item()
+            assert max_diff == 0.0, f"Plain FP8 runtime LoRA mismatch ({fp8}, res={num_res}): max_diff={max_diff}"
+
+            # Verify resident FP8 slabs remain bit-identical to unpatched base host slabs
+            for r_idx, r_slab in ring._resident_slabs.items():
+                assert torch.equal(r_slab.cpu(), orig_host_bytes[r_idx]), "Resident FP8 slab was mutated!"
+            # Verify weight_function was cleanly restored on templates and resident blocks
+            for tmpl in ring._slot_templates:
+                assert tmpl.fc1.weight_function == []
+            for r_blk in ring._resident_blocks.values():
+                assert r_blk.fc1.weight_function == []
+
+        # STRATARING_FP8_LORA=bake disables _strata_runtime and routes back to in-place FP8 bake
+        with patch.dict(os.environ, {"STRATARING_FP8_LORA": "bake"}):
+            compiled_bake = nodes_mod._compile_layer_patch_fns("blocks", ring, raw_patches, device)
+            assert all(not hasattr(fn, "_strata_runtime") for items in compiled_bake.values() for _, fn in items)
+            ring.set_layer_patches("fp8_bake_v1", compiled_bake)
+            assert len(ring._layer_patch_fns) == n_layers
+            assert not ring._quant_layer_patch_fns
+
+        ring.release_all()
+
+    # Non-cast module (plain nn.Linear without weight_function) falls back to FP8 bake with a warning
+    non_cast_blocks = nn.ModuleList([_NonCastFP8Block(dim, torch.float8_e4m3fn) for _ in range(2)])
+    nc_patches = {
+        "diffusion_model.blocks.0.fc1.weight": [
+            (0.5, LoRAAdapter(set(), (torch.randn(dim, 8, dtype=torch.bfloat16) * 0.04,
+                                      torch.randn(8, dim, dtype=torch.bfloat16) * 0.04, 8.0, None, None, None)),
+             1.0, None, None)
+        ]
+    }
+    ring_nc = StrataRingModuleList(non_cast_blocks, device=device, enable_timing=False)
+    compiled_nc = nodes_mod._compile_layer_patch_fns("blocks", ring_nc, nc_patches, device)
+    ring_nc.set_layer_patches("fp8_noncast_v1", compiled_nc)
+    assert len(ring_nc._layer_patch_fns) == 1
+    assert not ring_nc._quant_layer_patch_fns
+    assert ring_nc._warned_no_cast_hook is True
+    ring_nc.release_all()
+
+    print("PASS: test_plain_fp8_runtime_lora_no_reround (e4m3fn + e5m2, 0.0 diff, untouched FP8 slabs, bake + non-cast fallback)")
+
+
 def test_aimdo_c_pointer_not_duplicated() -> None:
     """Verify DynamicVRAM/aimdo transient handles (_v, _pin_state) are stripped before deepcopy (no double-free)."""
     freed_ptrs: set[int] = set()
@@ -858,6 +1008,7 @@ if __name__ == "__main__":
     test_streamed_large_lora_zero_vram_parity()
     test_pinned_alloc_failure_falls_back_to_pageable()
     test_plain_fp8_lora_matches_comfy_patch_weight()
+    test_plain_fp8_runtime_lora_no_reround()
     test_aimdo_c_pointer_not_duplicated()
     test_vsa_block_patch_both_orderings()
     test_mid_step_interrupt_and_recovery()

@@ -5,6 +5,7 @@ Place `StrataRing Offload` AFTER any `LoraLoader` nodes (right before `KSampler`
 from __future__ import annotations
 
 import logging
+import os
 import time
 import weakref
 from typing import Any, Callable, Optional
@@ -320,6 +321,43 @@ def _make_fp8_patch(
     return _apply_fp8
 
 
+# How LoRAs are applied to plain (non-QuantizedTensor) FP8 weights (`STRATARING_FP8_LORA`):
+#   "runtime" (default): apply the LoRA to the BF16/FP16 copy that ComfyUI's cast ops make during
+#       forward (via `weight_function`, matching the QuantizedTensor path). The FP8 base weights
+#       are never modified, avoiding the double-rounding grain/dithering of baking back into FP8.
+#   "bake": legacy behavior - merge into the FP8 slot with stochastic rounding.
+def _make_fp8_runtime_patch(
+    ops: list[Callable[[torch.Tensor], None]],
+    key: str,
+    compute_dtype: torch.dtype,
+) -> Callable[[torch.Tensor], None]:
+    """Return a patch for a plain FP8 weight that applies at cast time instead of baking into FP8.
+
+    The returned callable is the legacy in-place baker (used when the layer has no ComfyUI
+    `weight_function` hook, or with `STRATARING_FP8_LORA=bake`). It carries `_strata_runtime`,
+    a callable that receives the freshly cast compute-dtype weight from ComfyUI's
+    `cast_bias_weight`, applies the LoRA in place, and returns it without touching the FP8 slot.
+    """
+    bake = _make_fp8_patch(ops, key, compute_dtype)
+    if os.environ.get("STRATARING_FP8_LORA", "runtime").strip().lower() == "bake":
+        return bake
+
+    def _runtime(w: torch.Tensor) -> torch.Tensor:
+        # `w` is the copy ComfyUI's cast_bias_weight made from the FP8 slot (copy=True when a
+        # weight_function is present), so modifying it in place never touches the base slab.
+        if w.dtype == compute_dtype:
+            for op in ops:
+                op(w)
+            return w
+        tmp = w.to(compute_dtype)
+        for op in ops:
+            op(tmp)
+        return tmp.to(w.dtype)
+
+    bake._strata_runtime = _runtime  # type: ignore[attr-defined]
+    return bake
+
+
 def _estimate_patch_bytes(raw_patches: dict[str, list], prefix: str) -> int:
     """Estimate total tensor bytes across all patches targeting `prefix`."""
     total = 0
@@ -415,7 +453,7 @@ def _compile_layer_patch_fns(
                 ops.append(_make_fallback(key, staged_one))
 
         if is_plain_fp8 and ops:
-            compiled.setdefault(layer_idx, []).append((param_name, _make_fp8_patch(ops, key, target_dtype)))
+            compiled.setdefault(layer_idx, []).append((param_name, _make_fp8_runtime_patch(ops, key, target_dtype)))
         elif len(ops) == 1:
             compiled.setdefault(layer_idx, []).append((param_name, ops[0]))
         elif ops:

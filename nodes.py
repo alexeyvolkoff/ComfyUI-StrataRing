@@ -5,7 +5,6 @@ Place `StrataRing Offload` AFTER any `LoraLoader` nodes (right before `KSampler`
 from __future__ import annotations
 
 import logging
-import os
 import time
 import weakref
 from typing import Any, Callable, Optional
@@ -115,6 +114,7 @@ def _install_soft_empty_cache_host_flush(mm: Any) -> None:
 def _discover_or_attach_rings(
     dm: nn.Module,
     device: torch.device,
+    pin_mode: str = "register",
 ) -> tuple[dict[str, StrataRingModuleList], dict[int, Any]]:
     """Find or pack all qualifying homogeneous DiT ModuleLists on `diffusion_model`."""
     cached = _DM_RING_CACHE.get(dm)
@@ -139,7 +139,7 @@ def _discover_or_attach_rings(
             if spec is None:
                 continue
             orig_ids = [id(b) for b in obj]
-            ring = StrataRingModuleList(obj, device=device, enable_timing=True)
+            ring = StrataRingModuleList(obj, device=device, enable_timing=True, pin_mode=pin_mode)
             setattr(dm, attr, ring)
             rings[attr] = ring
             for oid, proxy in zip(orig_ids, ring._proxies):
@@ -321,7 +321,7 @@ def _make_fp8_patch(
     return _apply_fp8
 
 
-# How LoRAs are applied to plain (non-QuantizedTensor) FP8 weights (`STRATARING_FP8_LORA`):
+# How LoRAs are applied to plain (non-QuantizedTensor) FP8 weights (`fp8_lora_mode`):
 #   "runtime" (default): apply the LoRA to the BF16/FP16 copy that ComfyUI's cast ops make during
 #       forward (via `weight_function`, matching the QuantizedTensor path). The FP8 base weights
 #       are never modified, avoiding the double-rounding grain/dithering of baking back into FP8.
@@ -330,16 +330,17 @@ def _make_fp8_runtime_patch(
     ops: list[Callable[[torch.Tensor], None]],
     key: str,
     compute_dtype: torch.dtype,
+    fp8_lora_mode: str = "runtime",
 ) -> Callable[[torch.Tensor], None]:
     """Return a patch for a plain FP8 weight that applies at cast time instead of baking into FP8.
 
     The returned callable is the legacy in-place baker (used when the layer has no ComfyUI
-    `weight_function` hook, or with `STRATARING_FP8_LORA=bake`). It carries `_strata_runtime`,
+    `weight_function` hook, or with `fp8_lora_mode="bake"`). It carries `_strata_runtime`,
     a callable that receives the freshly cast compute-dtype weight from ComfyUI's
     `cast_bias_weight`, applies the LoRA in place, and returns it without touching the FP8 slot.
     """
     bake = _make_fp8_patch(ops, key, compute_dtype)
-    if os.environ.get("STRATARING_FP8_LORA", "runtime").strip().lower() == "bake":
+    if (fp8_lora_mode or "runtime").strip().lower() == "bake":
         return bake
 
     def _runtime(w: torch.Tensor) -> torch.Tensor:
@@ -384,6 +385,7 @@ def _compile_layer_patch_fns(
     raw_patches: dict[str, list],
     device: torch.device,
     max_gpu_lora_mb: float = 256.0,
+    fp8_lora_mode: str = "runtime",
 ) -> dict[int, list[tuple[str, Callable[[torch.Tensor], None]]]]:
     """Convert ComfyUI `patches` dict entries for `diffusion_model.<attr>.<i>.<param>`
     into fast per-layer GPU-slot patch callables.
@@ -453,7 +455,9 @@ def _compile_layer_patch_fns(
                 ops.append(_make_fallback(key, staged_one))
 
         if is_plain_fp8 and ops:
-            compiled.setdefault(layer_idx, []).append((param_name, _make_fp8_runtime_patch(ops, key, target_dtype)))
+            compiled.setdefault(layer_idx, []).append(
+                (param_name, _make_fp8_runtime_patch(ops, key, target_dtype, fp8_lora_mode=fp8_lora_mode))
+            )
         elif len(ops) == 1:
             compiled.setdefault(layer_idx, []).append((param_name, ops[0]))
         elif ops:
@@ -674,7 +678,29 @@ class StrataRingOffload:
                         "tooltip": "Log per-generation DMA hiding percentage, compute vs transfer time, and VRAM usage.",
                     },
                 ),
-            }
+            },
+            "optional": {
+                "pin_mode": (
+                    ["register", "torch"],
+                    {
+                        "default": "register",
+                        "tooltip": (
+                            "Host RAM page-locking strategy: 'register' uses exact-size 4 KB-aligned cudaHostRegister "
+                            "(saves 30-50% pinned RAM); 'torch' uses legacy PyTorch pin_memory=True."
+                        ),
+                    },
+                ),
+                "fp8_lora_mode": (
+                    ["runtime", "bake"],
+                    {
+                        "default": "runtime",
+                        "tooltip": (
+                            "Plain FP8 checkpoint LoRA application: 'runtime' applies LoRA in compute dtype (BF16/FP32) "
+                            "at cast time (avoids FP8 double-rounding grain); 'bake' merges in-place into FP8 slots."
+                        ),
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("MODEL",)
@@ -695,6 +721,8 @@ class StrataRingOffload:
         vram_headroom_gb: float = 3.5,
         free_vram_after_sampling: bool = True,
         log_stats: bool = True,
+        pin_mode: str = "register",
+        fp8_lora_mode: str = "runtime",
     ) -> tuple[Any]:
         import comfy.model_management as mm
         from comfy.patcher_extension import CallbacksMP
@@ -705,7 +733,7 @@ class StrataRingOffload:
         dm = m.model.diffusion_model
         load_device = m.load_device if getattr(m.load_device, "type", "") == "cuda" else mm.get_torch_device()
 
-        rings, orig_id_to_proxy = _discover_or_attach_rings(dm, device=load_device)
+        rings, orig_id_to_proxy = _discover_or_attach_rings(dm, device=load_device, pin_mode=pin_mode)
         ring_attrs = tuple(rings.keys())
 
         # Wire ComfyUI interrupt checker onto every ring (responds within ~1 block on Cancel)
@@ -802,7 +830,12 @@ class StrataRingOffload:
                         patch_bytes = _estimate_patch_bytes(saved_patches, prefix)
                         state["cpu_streamed_loras"][attr] = patch_bytes > int(max_lora_mb * 1024 * 1024)
                         compiled = _compile_layer_patch_fns(
-                            attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb
+                            attr,
+                            ring,
+                            saved_patches,
+                            dev,
+                            max_gpu_lora_mb=max_lora_mb,
+                            fp8_lora_mode=fp8_lora_mode,
                         )
                     else:
                         state["cpu_streamed_loras"][attr] = False

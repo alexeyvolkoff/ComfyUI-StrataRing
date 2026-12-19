@@ -152,8 +152,8 @@ Full setup parameters and recommended host filters are in [`deploy/README.md`](d
 
 ## Requirements & Notes
 
-- **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12-24 GB models; 48-64 GB RAM for 26-40 GB BF16 models). Since `v0.1.3`, slabs are page-locked at their **exact size** via `cudaHostRegister` (avoiding PyTorch `CachingHostAllocator`'s power-of-two rounding that previously inflated pinned RAM by up to 1.5x on models like Qwen-Image, Krea 2, and MiniMax H3). Set `STRATARING_PIN_MODE=torch` to revert to legacy `pin_memory=True`.
-- **Plain FP8 + LoRA precision:** Since `v0.1.5`, LoRAs on plain FP8 checkpoints are applied at cast time in compute dtype (BF16/FP32) via ComfyUI's `weight_function` hook instead of re-rounding back into FP8, avoiding FP8 double-quantization grain. Set `STRATARING_FP8_LORA=bake` to restore legacy in-place FP8 baking.
+- **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12-24 GB models; 48-64 GB RAM for 26-40 GB BF16 models). Since `v0.1.3`, slabs are page-locked at their **exact size** via `cudaHostRegister` (avoiding PyTorch `CachingHostAllocator`'s power-of-two rounding that previously inflated pinned RAM by up to 1.5x on models like Qwen-Image, Krea 2, and MiniMax H3). Switch the optional `pin_mode` node input to `torch` to revert to legacy `pin_memory=True`.
+- **Plain FP8 + LoRA precision:** Since `v0.1.5`, LoRAs on plain FP8 checkpoints are applied at cast time in compute dtype (BF16/FP32) via ComfyUI's `weight_function` hook instead of re-rounding back into FP8, avoiding FP8 double-quantization grain. Switch the optional `fp8_lora_mode` node input to `bake` to restore legacy in-place FP8 baking.
 - **Zero-dependency core:** [`ring_streamer.py`](ring_streamer.py) has zero ComfyUI imports and can be reused directly in standalone PyTorch scripts.
 
 ---

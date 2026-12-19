@@ -28,7 +28,6 @@ from __future__ import annotations
 import dataclasses
 import gc
 import logging
-import os
 import time
 import weakref
 from dataclasses import dataclass
@@ -73,7 +72,7 @@ def release_pinned_host_cache(run_gc: bool = True) -> None:
             pass
 
 
-# How host slabs are page-locked (controlled by `STRATARING_PIN_MODE` env var):
+# How host slabs are page-locked (controlled by `pin_mode` parameter):
 #   "register" (default): exact-size 4 KB page-aligned CPU allocation + `cudaHostRegister`.
 #            Avoids PyTorch CachingHostAllocator's power-of-two rounding (e.g. 324 MB -> 512 MB,
 #            680-828 MB -> 1 GiB), saving 30-50% pinned host RAM on 32-64 GB systems.
@@ -464,6 +463,7 @@ class StrataRingModuleList(nn.Module):
         orig_blocks: nn.ModuleList,
         device: str | torch.device = "cuda",
         enable_timing: bool = True,
+        pin_mode: str = "register",
     ):
         super().__init__()
         spec = inspect_homogeneous_module_list(orig_blocks, min_blocks=2, min_total_bytes=0)
@@ -496,7 +496,7 @@ class StrataRingModuleList(nn.Module):
             pass
 
         t0 = time.perf_counter()
-        pin_mode = os.environ.get("STRATARING_PIN_MODE", "register").strip().lower()
+        pin_mode = (pin_mode or "register").strip().lower()
         pin_host = True
         use_register = (pin_mode == "register") and torch.cuda.is_available()
         self._host_slabs: list[torch.Tensor] = []

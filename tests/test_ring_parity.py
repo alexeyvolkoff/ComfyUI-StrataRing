@@ -449,9 +449,7 @@ def test_plain_fp8_lora_matches_comfy_patch_weight() -> None:
 def test_plain_fp8_runtime_lora_no_reround() -> None:
     """Plain FP8 weights with ComfyUI cast ops apply LoRA at cast time in compute dtype
     (no FP8 re-rounding), keep GPU/host FP8 slabs bit-identical, clean up weight_function,
-    fall back to bake for non-cast modules, and honor STRATARING_FP8_LORA=bake."""
-    import os
-    from unittest.mock import patch
+    fall back to bake for non-cast modules, and honor fp8_lora_mode="bake"."""
 
     sys.path.insert(0, str(REPO_ROOT.parent.parent))  # ComfyUI root when run from custom_nodes/
     try:

@@ -23,8 +23,9 @@ Set the environment variable `STRATARING_PRESET` (comma-separated values are sup
 ## Option 1: Vast.ai Template (`vastai/comfy` + Provisioning Script)
 
 **1-Click Template Links:**
-- Standalone ComfyUI + StrataRing: [Launch on Vast.ai](https://cloud.vast.ai/create/?template_id=716252ccb1c0cbafc79d89f0e2577c43)
-- `imagine.direct` BYO-GPU Render Node (`DIRECT_RENDER_NODE=1`, P2P WebRTC by LinkID): [Launch on Vast.ai](https://cloud.vast.ai/create/?template_id=45168425ef72cf5b06238f627a8f5dc2)
+- Standalone ComfyUI + StrataRing (Krea 2 BF16): [Launch on Vast.ai](https://cloud.vast.ai/create/?template_id=43999bbbf869510555a01d7b6086f958&ref_id=935935)
+- MiniMax H3 Video + Audio BF16 on 12 GB GPUs: [Launch on Vast.ai](https://cloud.vast.ai/create/?template_id=279d005288dbfb7c0678a1aaa15e3d10&ref_id=935935)
+- `imagine.direct` BYO-GPU Render Node (`DIRECT_RENDER_NODE=1`, P2P WebRTC by LinkID): [Launch on Vast.ai](https://cloud.vast.ai/create/?template_id=68e43ddaf204bf95853392b4f85f1a59&ref_id=935935)
 
 Using Vast.ai's official `vastai/comfy` base image gives fast cold boots and zero custom image maintenance. Verified end-to-end on a `$0.109/hr` **RTX 3060 12 GB** (`64 GB` RAM, `23.4 GB/s` PCIe): `<90s` cold provisioning + 35.5 GB download, `50.3s` per warm `1024x1280` 8-step Krea 2 BF16 render (`1,656 MB` ring VRAM, `85.5%` DMA hidden).
 

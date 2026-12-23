@@ -1033,6 +1033,17 @@ class StrataRingModuleList(nn.Module):
         """Return lazy block proxy (or slice of proxies) with zero premature DMA."""
         return self._proxies[idx]
 
+    def __getattr__(self, name: str) -> Any:
+        """Allow `getattr(ring, '0')` (e.g. ComfyUI `comfy.utils.get_attr`) without exposing blocks to `modules()`."""
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            if name.isdigit():
+                idx = int(name)
+                if 0 <= idx < self._n_layers:
+                    return self._proxies[idx]
+            raise
+
     def __iter__(self) -> Iterator[_RingBlockCallable]:
         """Yield lazy block proxies with zero premature DMA (safe for `list(self.blocks)`)."""
         return iter(self._proxies)

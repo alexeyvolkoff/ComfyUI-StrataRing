@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import logging
 import time
+import types
+import uuid
 import weakref
 from typing import Any, Callable, Optional
 
@@ -618,6 +620,121 @@ def _extract_ring_patches(
     return extracted
 
 
+def _build_ring_key_set(rings: dict[str, StrataRingModuleList]) -> frozenset[str]:
+    """Return the exact set of full state-dict keys managed by StrataRing slabs."""
+    keys: set[str] = set()
+    for attr, ring in rings.items():
+        prefix = f"diffusion_model.{attr}."
+        for idx in range(len(ring)):
+            layer_prefix = f"{prefix}{idx}."
+            for entry in ring._entries:
+                keys.add(f"{layer_prefix}{entry.name}")
+    return frozenset(keys)
+
+
+def _merge_extracted_into_options(patcher: Any, extracted: dict[str, list]) -> dict[str, list]:
+    """Merge extracted ring patches into `patcher.model_options['_strata_ring_patches']`."""
+    saved = patcher.model_options.get("_strata_ring_patches")
+    if not isinstance(saved, dict):
+        saved = {}
+        patcher.model_options["_strata_ring_patches"] = saved
+    for k, plist in extracted.items():
+        saved[k] = list(saved.get(k, [])) + list(plist)
+    return saved
+
+
+def _install_downstream_patcher_hooks(
+    patcher: Any,
+    ring_attrs: tuple[str, ...],
+    ring_key_set: frozenset[str],
+) -> None:
+    """Install pre-load and `add_patches` wrappers on a ModelPatcher (and its clones).
+
+    Fixes two ComfyUI failure modes when a LoRA node (e.g. `LoraLoader` or custom
+    `MiniMax-H3 Turbo LoRA`) is placed AFTER `StrataRingOffload`:
+    1. Standard `add_patches()` checks `if key in self.model.state_dict()` and would
+       otherwise silently drop LoRA weights targeting packed StrataRing blocks.
+    2. Custom LoRA nodes that insert `diffusion_model.<attr>.0.*` directly into
+       `patcher.patches` would otherwise crash `ModelPatcher.load()` BEFORE
+       `CallbacksMP.ON_LOAD` (`on_load_after`) runs.
+    """
+    if getattr(patcher, "_strata_downstream_hooks_installed", False):
+        return
+    patcher._strata_downstream_hooks_installed = True
+
+    orig_add_patches = getattr(patcher, "add_patches", None)
+    if callable(orig_add_patches):
+        def _wrapped_add_patches(
+            self_p: Any,
+            patches: dict,
+            strength_patch: float = 1.0,
+            strength_model: float = 1.0,
+        ) -> list:
+            if not patches:
+                return orig_add_patches(patches, strength_patch, strength_model)
+            intercepted: set = set()
+            remaining: dict = {}
+            saved: Optional[dict[str, list]] = None
+            weights_changed = False
+            for k, patch in patches.items():
+                offset = None
+                function = None
+                if isinstance(k, str):
+                    key = k
+                else:
+                    key = k[0]
+                    offset = k[1] if len(k) > 1 else None
+                    function = k[2] if len(k) > 2 else None
+                is_config = isinstance(patch, tuple) and len(patch) == 2 and patch[0] == "config"
+                if not is_config and key in ring_key_set:
+                    if saved is None:
+                        cur = self_p.model_options.get("_strata_ring_patches")
+                        saved = {sk: list(sv) for sk, sv in cur.items()} if isinstance(cur, dict) else {}
+                        self_p.model_options["_strata_ring_patches"] = saved
+                    cur_list = list(saved.get(key, []))
+                    cur_list.append((strength_patch, patch, strength_model, offset, function))
+                    saved[key] = cur_list
+                    intercepted.add(k)
+                    weights_changed = True
+                else:
+                    remaining[k] = patch
+
+            applied = orig_add_patches(remaining, strength_patch, strength_model) if remaining else []
+            if weights_changed:
+                self_p.patches_uuid = uuid.uuid4()
+            if not intercepted:
+                return applied
+            merged = list(applied or [])
+            seen = set(merged)
+            for k in intercepted:
+                if k not in seen:
+                    merged.append(k)
+                    seen.add(k)
+            return merged
+
+        patcher.add_patches = types.MethodType(_wrapped_add_patches, patcher)
+
+    orig_load = getattr(patcher, "load", None)
+    if callable(orig_load):
+        def _wrapped_load(self_p: Any, *args: Any, **kwargs: Any) -> Any:
+            late = _extract_ring_patches(self_p, ring_attrs)
+            if late:
+                _merge_extracted_into_options(self_p, late)
+            return orig_load(*args, **kwargs)
+
+        patcher.load = types.MethodType(_wrapped_load, patcher)
+
+    orig_patch_model = getattr(patcher, "patch_model", None)
+    if callable(orig_patch_model):
+        def _wrapped_patch_model(self_p: Any, *args: Any, **kwargs: Any) -> Any:
+            late = _extract_ring_patches(self_p, ring_attrs)
+            if late:
+                _merge_extracted_into_options(self_p, late)
+            return orig_patch_model(*args, **kwargs)
+
+        patcher.patch_model = types.MethodType(_wrapped_patch_model, patcher)
+
+
 class StrataRingOffload:
     """ComfyUI node that replaces heavy DiT block lists with a zero-stall 2-slot pinned ring buffer."""
 
@@ -755,11 +872,16 @@ class StrataRingOffload:
         _install_post_text_refiner_offload(dm, weakref.ref(m))
 
         # Extract any LoRA / weight patches targeting streamed blocks from this clone
-        saved_patches = dict(m.model_options.get("_strata_ring_patches") or {})
+        ring_key_set = _build_ring_key_set(rings)
+        saved_patches = {
+            k: list(v)
+            for k, v in (m.model_options.get("_strata_ring_patches") or {}).items()
+        }
         newly_extracted = _extract_ring_patches(m, ring_attrs)
         for k, plist in newly_extracted.items():
             saved_patches[k] = list(saved_patches.get(k, [])) + list(plist)
         m.model_options["_strata_ring_patches"] = saved_patches
+        _install_downstream_patcher_hooks(m, ring_attrs, ring_key_set)
 
         # Tell ComfyUI's VRAM manager the true compact GPU size (head/tail + 2 ring slabs per ring)
         ring_min_vram = sum(2 * r.slab_bytes for r in rings.values())
@@ -771,18 +893,24 @@ class StrataRingOffload:
         # Per-clone runtime state stored in closure
         state: dict[str, Any] = {
             "t_start": 0.0,
-            "patch_uuid": (m.patches_uuid, len(saved_patches)),
             "cpu_streamed_loras": {},
         }
 
         def _prepare_rings(patcher: Any, device: Optional[torch.device] = None) -> None:
             dev = device if (device is not None and device.type == "cuda") else load_device
-            # Also catch any LoRA attached downstream of StrataRingOffload
+            # Pull any LoRA attached downstream of StrataRingOffload (including direct `patcher.patches` mutations)
+            cur_patches = patcher.model_options.get("_strata_ring_patches")
+            if not isinstance(cur_patches, dict):
+                cur_patches = {}
+                patcher.model_options["_strata_ring_patches"] = cur_patches
             late_patches = _extract_ring_patches(patcher, ring_attrs)
             if late_patches:
-                for k, plist in late_patches.items():
-                    saved_patches[k] = list(saved_patches.get(k, [])) + list(plist)
-                state["patch_uuid"] = (patcher.patches_uuid, len(saved_patches))
+                cur_patches = _merge_extracted_into_options(patcher, late_patches)
+            cur_patch_fp = (
+                patcher.patches_uuid,
+                len(cur_patches),
+                sum(len(v) for v in cur_patches.values()),
+            )
 
             # Split VRAM budget across rings if a dual-stream model has >1 ModuleList
             n_rings = len(rings)
@@ -815,7 +943,7 @@ class StrataRingOffload:
                     vram_headroom_gb=effective_headroom_gb + extra_other_rings_gb,
                     enable_timing=bool(log_stats),
                 )
-                if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
+                if ring._active_patch_fingerprint != cur_patch_fp or ring._resident_patched_fingerprint != cur_patch_fp:
                     # Use a tighter GPU-resident LoRA threshold on 8 GB GPUs so activations keep headroom
                     max_lora_mb = 512.0
                     try:
@@ -825,14 +953,14 @@ class StrataRingOffload:
                                 max_lora_mb = 256.0
                     except Exception:
                         pass
-                    if saved_patches:
+                    if cur_patches:
                         prefix = f"diffusion_model.{attr}."
-                        patch_bytes = _estimate_patch_bytes(saved_patches, prefix)
+                        patch_bytes = _estimate_patch_bytes(cur_patches, prefix)
                         state["cpu_streamed_loras"][attr] = patch_bytes > int(max_lora_mb * 1024 * 1024)
                         compiled = _compile_layer_patch_fns(
                             attr,
                             ring,
-                            saved_patches,
+                            cur_patches,
                             dev,
                             max_gpu_lora_mb=max_lora_mb,
                             fp8_lora_mode=fp8_lora_mode,
@@ -840,7 +968,7 @@ class StrataRingOffload:
                     else:
                         state["cpu_streamed_loras"][attr] = False
                         compiled = {}
-                    ring.set_layer_patches(state["patch_uuid"], compiled)
+                    ring.set_layer_patches(cur_patch_fp, compiled)
 
         def _on_load(patcher: Any, device_to: Any, *args: Any, **kwargs: Any) -> None:
             dev = device_to if isinstance(device_to, torch.device) and device_to.type == "cuda" else load_device
@@ -888,8 +1016,17 @@ class StrataRingOffload:
                 ring.release_gpu()
             release_pinned_host_cache(run_gc=False)
 
+        def _on_clone(orig_patcher: Any, new_patcher: Any) -> None:
+            orig_saved = orig_patcher.model_options.get("_strata_ring_patches")
+            if isinstance(orig_saved, dict):
+                new_patcher.model_options["_strata_ring_patches"] = {
+                    k: list(v) for k, v in orig_saved.items()
+                }
+            _install_downstream_patcher_hooks(new_patcher, ring_attrs, ring_key_set)
+
         # Replace any prior StrataRing callbacks cleanly on this clone
         for cb_type in (
+            CallbacksMP.ON_CLONE,
             CallbacksMP.ON_LOAD,
             CallbacksMP.ON_PRE_RUN,
             CallbacksMP.ON_CLEANUP,
@@ -897,6 +1034,7 @@ class StrataRingOffload:
         ):
             m.remove_callbacks_with_key(cb_type, "strata_ring")
 
+        m.add_callback_with_key(CallbacksMP.ON_CLONE, "strata_ring", _on_clone)
         m.add_callback_with_key(CallbacksMP.ON_LOAD, "strata_ring", _on_load)
         m.add_callback_with_key(CallbacksMP.ON_PRE_RUN, "strata_ring", _on_pre_run)
         m.add_callback_with_key(CallbacksMP.ON_CLEANUP, "strata_ring", _on_cleanup)

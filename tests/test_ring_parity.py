@@ -989,6 +989,98 @@ def test_cuda_host_register_exact_pin_and_lifecycle() -> None:
     print("PASS: test_cuda_host_register_exact_pin_and_lifecycle (mocked + real CUDA bit-exact)")
 
 
+def test_downstream_lora_and_numeric_getattr():
+    """Verify downstream LoRAs (placed AFTER StrataRingOffload) & getattr(ring, '0') never crash load()."""
+    nodes_mod = import_module("ComfyUI-StrataRing.nodes")
+
+    blocks = nn.ModuleList([_ToyBlock(dim=64) for _ in range(4)])
+    ring = StrataRingModuleList(blocks, device="cpu", enable_timing=False, pin_mode="torch")
+
+    # 1. Numeric getattr resolves to lazy proxy without polluting PyTorch registries
+    assert getattr(ring, "0") is ring[0]
+    assert getattr(ring, "3") is ring[3]
+    assert hasattr(ring, "0") and not hasattr(ring, "4")
+    assert list(ring.named_modules()) == [("", ring)]
+    assert list(ring.parameters()) == []
+    assert "0.fc1.weight" in ring.state_dict()
+    try:
+        getattr(ring, "4")
+        raise AssertionError("Expected AttributeError for out-of-range index")
+    except AttributeError:
+        pass
+
+    # 2. Fake ModelPatcher simulating ComfyUI's add_patches() + load() + clone()
+    class _FakeModel(nn.Module):
+        def __init__(self, r):
+            super().__init__()
+            self.diffusion_model = nn.Module()
+            self.diffusion_model.layers = r
+            self.diffusion_model.head = nn.Linear(64, 64)
+
+    class _FakePatcher:
+        def __init__(self, model):
+            self.model = model
+            self.patches: dict = {}
+            self.patches_uuid = "init"
+            self.model_options: dict = {}
+            self.load_saw_ring_patch = False
+
+        def add_patches(self, patches, strength_patch=1.0, strength_model=1.0):
+            sd = self.model.state_dict()
+            applied = []
+            for k, v in patches.items():
+                key = k if isinstance(k, str) else k[0]
+                if key in sd:
+                    self.patches.setdefault(key, []).append((strength_patch, v, strength_model, None, None))
+                    applied.append(k)
+            return applied
+
+        def load(self, *args, **kwargs):
+            # Simulate ModelPatcher.load() crashing if any packed ring key survived in self.patches
+            for k in self.patches:
+                if k.startswith("diffusion_model.layers."):
+                    self.load_saw_ring_patch = True
+                    raise AttributeError(f"Unextracted ring patch reached ModelPatcher.load(): {k}")
+
+        def patch_model(self, *args, **kwargs):
+            self.load(*args, **kwargs)
+
+    fake_model = _FakeModel(ring)
+    patcher = _FakePatcher(fake_model)
+    ring_attrs = ("layers",)
+    ring_key_set = nodes_mod._build_ring_key_set({"layers": ring})
+    assert "diffusion_model.layers.0.fc1.weight" in ring_key_set
+
+    nodes_mod._install_downstream_patcher_hooks(patcher, ring_attrs, ring_key_set)
+
+    # Case A: standard downstream LoraLoader calling add_patches()
+    dummy_delta = torch.ones(128, 64) * 0.01
+    applied = patcher.add_patches(
+        {
+            "diffusion_model.layers.0.fc1.weight": ("diff", (dummy_delta,)),
+            "diffusion_model.head.weight": ("diff", (torch.ones(64, 64) * 0.01,)),
+        },
+        strength_patch=0.8,
+        strength_model=1.0,
+    )
+    assert "diffusion_model.layers.0.fc1.weight" in applied
+    assert "diffusion_model.head.weight" in applied
+    assert "diffusion_model.layers.0.fc1.weight" not in patcher.patches
+    assert "diffusion_model.head.weight" in patcher.patches
+    assert "diffusion_model.layers.0.fc1.weight" in patcher.model_options["_strata_ring_patches"]
+    assert patcher.patches_uuid != "init"
+
+    # Case B: custom downstream LoRA node (e.g. MiniMax-H3 Turbo LoRA) mutating patcher.patches directly
+    patcher.patches["diffusion_model.layers.2.fc2.weight"] = [(1.0, ("diff", (dummy_delta.T,)), 1.0, None, None)]
+    patcher.load()  # Must extract BEFORE orig_load and never raise AttributeError
+    assert not patcher.load_saw_ring_patch
+    assert "diffusion_model.layers.2.fc2.weight" not in patcher.patches
+    assert "diffusion_model.layers.2.fc2.weight" in patcher.model_options["_strata_ring_patches"]
+
+    ring.release_all()
+    print("PASS: test_downstream_lora_and_numeric_getattr")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -1005,4 +1097,5 @@ if __name__ == "__main__":
     test_comfy_kitchen_int8_convrot_live_scale_parity()
     test_pinned_host_ram_released_on_model_eviction()
     test_cuda_host_register_exact_pin_and_lifecycle()
+    test_downstream_lora_and_numeric_getattr()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

@@ -989,6 +989,93 @@ def test_cuda_host_register_exact_pin_and_lifecycle() -> None:
     print("PASS: test_cuda_host_register_exact_pin_and_lifecycle (mocked + real CUDA bit-exact)")
 
 
+def test_mapped_source_pages_released_after_pack() -> None:
+    """On Windows, packed file-mapped weights must leave the working set and stay readable."""
+    if sys.platform != "win32":
+        return
+    try:
+        import psutil
+    except ImportError:
+        print("SKIP: test_mapped_source_pages_released_after_pack (psutil not installed)")
+        return
+    import gc
+    import tempfile
+
+    n = 64 * 1024 * 1024
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "weights.bin"
+        path.write_bytes(b"\x07" * n)
+        src = torch.from_file(str(path), shared=True, size=n, dtype=torch.uint8)
+        assert int(src.sum()) == 7 * n  # fault every page in
+        before = psutil.Process().memory_info().rss
+        ring_mod._release_mapped_source_pages(src)
+        freed = before - psutil.Process().memory_info().rss
+        assert freed > 0.8 * n, f"Expected ~{n} bytes to leave the working set, got {freed}"
+        assert int(src.sum()) == 7 * n, "Released pages must read back unchanged"
+        del src
+        gc.collect()
+    print("PASS: test_mapped_source_pages_released_after_pack")
+
+
+def test_stale_resident_weights_do_not_break_packing() -> None:
+    """A model that already ran under DynamicVRAM carries `_v_weight` tensors with freed storage."""
+
+    class _FreedTensor:
+        def __deepcopy__(self, memo):
+            raise RuntimeError("Attempted to call copy_() on an invalid python storage.")
+
+    class _Group:
+        def __init__(self) -> None:
+            self._v = _FreedTensor()
+            self._v_weight = _FreedTensor()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    blocks = nn.ModuleList([_ToyBlock(64) for _ in range(4)])
+    for blk in blocks:
+        blk.fc1._v_weight = _FreedTensor()
+        blk.fc1._v_bias = _FreedTensor()
+        blk.fc2._combined_linear = _Group()
+    ring = StrataRingModuleList(blocks, device=device, enable_timing=False)
+    assert ring._slot_templates[0].fc1._v_weight is None
+    assert ring._slot_templates[0].fc2._combined_linear._v_weight is None
+    ring.release_all()
+    print("PASS: test_stale_resident_weights_do_not_break_packing")
+
+
+def test_failed_pack_is_reported_and_retry_works() -> None:
+    """A failed pack must raise a clear error next time, and a retry that succeeds must not be rejected."""
+    from unittest.mock import patch
+
+    nodes_mod = import_module("ComfyUI-StrataRing.nodes")
+
+    class _DM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([_ToyBlock(1024) for _ in range(16)])
+
+    def attach(dm: nn.Module):
+        return nodes_mod._discover_or_attach_rings(dm, device=torch.device("cpu"), pin_mode="torch")
+
+    def expect_error(dm: nn.Module, text: str) -> None:
+        try:
+            attach(dm)
+        except RuntimeError as exc:
+            assert text in str(exc), f"Unexpected error: {exc}"
+        else:
+            raise AssertionError("Expected a RuntimeError")
+
+    dm = _DM()
+    with patch.object(nodes_mod.StrataRingModuleList, "__init__", side_effect=RuntimeError("boom")):
+        expect_error(dm, "boom")
+    blocks, dm.blocks = dm.blocks, nn.ModuleList()  # what a partly packed model looks like to the next prompt
+    expect_error(dm, "incomplete in memory")
+    dm.blocks = blocks  # nothing was actually lost here, so packing again must succeed
+    rings, _ = attach(dm)
+    assert set(rings) == {"blocks"}
+    rings["blocks"].release_all()
+    print("PASS: test_failed_pack_is_reported_and_retry_works")
+
+
 def test_downstream_lora_and_numeric_getattr():
     """Verify downstream LoRAs (placed AFTER StrataRingOffload) & getattr(ring, '0') never crash load()."""
     nodes_mod = import_module("ComfyUI-StrataRing.nodes")
@@ -1097,5 +1184,8 @@ if __name__ == "__main__":
     test_comfy_kitchen_int8_convrot_live_scale_parity()
     test_pinned_host_ram_released_on_model_eviction()
     test_cuda_host_register_exact_pin_and_lifecycle()
+    test_mapped_source_pages_released_after_pack()
+    test_stale_resident_weights_do_not_break_packing()
+    test_failed_pack_is_reported_and_retry_works()
     test_downstream_lora_and_numeric_getattr()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

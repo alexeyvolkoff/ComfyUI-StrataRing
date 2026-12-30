@@ -802,7 +802,7 @@ class StrataRingOffload:
                     {
                         "default": "register",
                         "tooltip": (
-                            "Host RAM page-locking strategy: 'register' uses exact-size 4 KB-aligned cudaHostRegister "
+                            "Host RAM page-locking strategy: 'register' uses exact-size 4 KB-aligned cudaHostRegister / hipHostRegister "
                             "(saves 30-50% pinned RAM); 'torch' uses legacy PyTorch pin_memory=True."
                         ),
                     },

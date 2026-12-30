@@ -1,6 +1,6 @@
 [project]
 name = "strataring"
-description = "Run full-precision BF16 DiT models (Krea 2, MiniMax H3, Z-Image, Qwen-Image) on 8-12 GB GPUs with exact-size cudaHostRegister pinned ring-buffer streaming, lookahead PCIe prefetch, and zero-alloc LoRA patching."
+description = "Run full-precision BF16 DiT models (Krea 2, MiniMax H3, Z-Image, Qwen-Image) on 8-12 GB GPUs with exact-size cudaHostRegister / hipHostRegister pinned ring-buffer streaming, lookahead PCIe prefetch, and zero-alloc LoRA patching."
 version = "0.1.8"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -9,6 +9,7 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: Microsoft :: Windows",
     "Environment :: GPU :: NVIDIA CUDA",
+    "Environment :: GPU :: AMD ROCm",
 ]
 
 [project.urls]

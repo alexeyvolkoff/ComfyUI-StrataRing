@@ -400,6 +400,55 @@ def inspect_homogeneous_module_list(
     return entries, slab_bytes, total_bytes
 
 
+class _RingSubmoduleProxy:
+    """Live-resolving submodule proxy returned by `_RingBlockCallable.__getattr__` when
+    external block-replace hooks (such as `ComfyUI-MiniMaxH3-Accelerator`'s `RefKVCache`)
+    read `block.attn` *before* calling `block(...)`.
+
+    Every call and attribute lookup dispatches to `ring._active_blk` while `_exec_block(idx)`
+    is running, so odd ping-pong slots and hybrid resident/streamed splits always use block
+    `idx`'s real GPU weights instead of aliasing `slot_templates[0]`.
+    """
+
+    __slots__ = ("_ring_ref", "_idx", "_path")
+
+    def __init__(self, ring: "StrataRingModuleList", idx: int, path: tuple[str, ...]):
+        self._ring_ref = weakref.ref(ring)
+        self._idx = idx
+        self._path = path
+
+    def _resolve_block(self) -> tuple["StrataRingModuleList", int, nn.Module, bool]:
+        ring = object.__getattribute__(self, "_ring_ref")()
+        if ring is None:
+            raise RuntimeError("[StrataRing] Attempted to access block submodule after StrataRingModuleList was released.")
+        idx = object.__getattribute__(self, "_idx")
+        if ring._active_idx == idx and ring._active_blk is not None:
+            return ring, idx, ring._active_blk, True
+        res_blk = ring._resident_blocks.get(idx)
+        if res_blk is not None:
+            return ring, idx, res_blk, True
+        return ring, idx, ring._slot_templates[0], False
+
+    def _resolve(self) -> Any:
+        _, _, obj, _ = self._resolve_block()
+        for attr in object.__getattribute__(self, "_path"):
+            obj = getattr(obj, attr)
+        return obj
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._resolve()(*args, **kwargs)
+
+    def __getattr__(self, sub_name: str) -> Any:
+        ring, idx, obj, is_live = self._resolve_block()
+        path = object.__getattribute__(self, "_path")
+        for attr in path:
+            obj = getattr(obj, attr)
+        val = getattr(obj, sub_name)
+        if not is_live and isinstance(val, nn.Module):
+            return _RingSubmoduleProxy(ring, idx, (*path, sub_name))
+        return val
+
+
 class _RingBlockCallable:
     """Lazy proxy yielded by `StrataRingModuleList.__iter__` / `__getitem__`.
 
@@ -440,13 +489,20 @@ class _RingBlockCallable:
         ring = self._get_ring()
         idx = object.__getattribute__(self, "_idx")
         # During active block execution (e.g. ComfyUI Model Sparse Attention / VSA calling
-        # `block.attn`), always resolve to the live GPU slot (slot 0, slot 1, or resident)!
+        # `block.attn`), always resolve directly to the live GPU slot (slot 0, slot 1, or resident)!
         if ring._active_idx == idx and ring._active_blk is not None:
             return getattr(ring._active_blk, name)
         res_blk = ring._resident_blocks.get(idx)
         if res_blk is not None:
             return getattr(res_blk, name)
-        return getattr(ring._slot_templates[0], name)
+        val = getattr(ring._slot_templates[0], name)
+        # If an external block-replace hook (e.g. MiniMaxH3Accelerator RefKVCache) reads a
+        # child nn.Module like `block.attn` *before* entering `block(...)`, return a live-resolving
+        # proxy so subsequent calls inside `block.forward()` dispatch to the active ping-pong slot
+        # rather than pinning slot 0 (which is concurrently overwritten by lookahead DMA on odd blocks).
+        if isinstance(val, nn.Module):
+            return _RingSubmoduleProxy(ring, idx, (name,))
+        return val
 
 
 class StrataRingModuleList(nn.Module):

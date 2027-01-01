@@ -1081,6 +1081,75 @@ def test_downstream_lora_and_numeric_getattr():
     print("PASS: test_downstream_lora_and_numeric_getattr")
 
 
+def test_precall_submodule_proxy_ref_kv_cache_parity() -> None:
+    """Reproduce `ComfyUI-MiniMaxH3-Accelerator` RefKVCache pattern:
+    reads `block.attn` *before* calling `block(...)`, passes a custom `attention` closure
+    into `block(...)` that invokes both `attn(h)` (capture) and `attn.qkv_proj`/`attn.out_proj`
+    (replay) across even and odd ping-pong blocks. Must match resident GPU bit-for-bit.
+    """
+    class _ToyAttn(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.heads = 4
+            self.head_dim = dim // 4
+            self.qkv_proj = nn.Linear(dim, dim, bias=True)
+            self.out_proj = nn.Linear(dim, dim, bias=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.out_proj(torch.nn.functional.silu(self.qkv_proj(x)))
+
+    class _ToyH3Block(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.norm = nn.LayerNorm(dim)
+            self.attn = _ToyAttn(dim)
+
+        def forward(self, x: torch.Tensor, attention=None) -> torch.Tensor:
+            h = self.norm(x)
+            out = attention(h) if attention is not None else self.attn(h)
+            return x + out * 0.1
+
+    torch.manual_seed(314)
+    n_layers, dim = 7, 128
+    x = torch.randn(2, 16, dim, device="cuda", dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyH3Block(dim).to(torch.bfloat16) for _ in range(n_layers)])
+    ref_gpu = copy.deepcopy(ref_blocks).to("cuda")
+
+    def _run_with_ref_kv_pattern(blocks) -> torch.Tensor:
+        h = x
+        for step in range(3):
+            for i in range(n_layers):
+                blk = blocks[i]
+                # Pre-call introspection + closure capture BEFORE blk(...) executes!
+                attn = blk.attn
+                assert callable(attn)
+                assert hasattr(attn, "heads") and attn.heads == 4
+                assert hasattr(attn, "qkv_proj") and hasattr(attn, "out_proj")
+                if step == 0:
+                    # Capture path: calls `attn(h)` directly inside block.forward()
+                    def _attn_cb(t, _a=attn):
+                        return _a(t)
+                else:
+                    # Replay path: calls `attn.qkv_proj` + `attn.out_proj` inside block.forward()
+                    def _attn_cb(t, _a=attn):
+                        return _a.out_proj(torch.nn.functional.silu(_a.qkv_proj(t)))
+                h = blk(h, attention=_attn_cb)
+        return h
+
+    with torch.inference_mode():
+        y_ref = _run_with_ref_kv_pattern(ref_gpu)
+
+    ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device="cuda", enable_timing=False)
+    for cache_gb in (0.0, (2 * ring.slab_bytes + 4096) / (1024 ** 3)):
+        ring.ensure_gpu_ready(cache_vram_gb=cache_gb)
+        with torch.inference_mode():
+            y_ring = _run_with_ref_kv_pattern(ring)
+        diff = (y_ring - y_ref).abs().max().item()
+        assert diff == 0.0, f"Pre-call submodule proxy (RefKVCache) parity mismatch (cache={cache_gb}): {diff}"
+    ring.release_all()
+    print("PASS: test_precall_submodule_proxy_ref_kv_cache_parity (exact 0.0 diff across capture & replay)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -1098,4 +1167,5 @@ if __name__ == "__main__":
     test_pinned_host_ram_released_on_model_eviction()
     test_cuda_host_register_exact_pin_and_lifecycle()
     test_downstream_lora_and_numeric_getattr()
+    test_precall_submodule_proxy_ref_kv_cache_parity()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

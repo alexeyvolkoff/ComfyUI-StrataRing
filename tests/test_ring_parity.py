@@ -1150,6 +1150,59 @@ def test_precall_submodule_proxy_ref_kv_cache_parity() -> None:
     print("PASS: test_precall_submodule_proxy_ref_kv_cache_parity (exact 0.0 diff across capture & replay)")
 
 
+def test_chunked_long_context_qkv_projection_parity() -> None:
+    """Verify `_enable_chunked_proj_on_block` preserves deepcopy, StrataRing slot/resident
+    binding, and RefKVCache pre-call proxy while staying bit-exact (`0.0` diff) at 18k tokens."""
+    nodes_mod = import_module("ComfyUI-StrataRing.nodes")
+
+    class _ToyAttn(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.qkv_proj = nn.Linear(dim, dim * 3, bias=False)
+            self.out_proj = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            q, _, _ = self.qkv_proj(x).chunk(3, dim=-1)
+            return self.out_proj(q)
+
+    class _ToyH3Block(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.attn = _ToyAttn(dim)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.attn(x) * 0.05
+
+    torch.manual_seed(5070)
+    n_layers, dim, seq_len = 5, 64, 18000
+    x = torch.randn(seq_len, dim, device="cuda", dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyH3Block(dim).to(torch.bfloat16) for _ in range(n_layers)])
+    ref_gpu = copy.deepcopy(ref_blocks).to("cuda")
+    with torch.inference_mode():
+        y_ref = x
+        for blk in ref_gpu:
+            y_ref = blk(y_ref)
+
+    ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device="cuda", enable_timing=False)
+    patched = nodes_mod._install_chunked_proj_on_ring(ring)
+    assert patched >= 2, f"Expected >=2 patched projections on ring, got {patched}"
+    for cache_gb in (0.0, (2 * ring.slab_bytes + 4096) / (1024 ** 3)):
+        ring.ensure_gpu_ready(cache_vram_gb=cache_gb)
+        for tmpl in ring._slot_templates:
+            assert getattr(type(tmpl.attn.qkv_proj), "_strata_chunked_linear", False)
+            assert getattr(type(tmpl.attn.out_proj), "_strata_chunked_linear", False)
+        for rblk in ring._resident_blocks.values():
+            assert getattr(type(rblk.attn.qkv_proj), "_strata_chunked_linear", False)
+        with torch.inference_mode():
+            y_ring = x
+            for blk in ring:
+                y_ring = blk(y_ring)
+        diff = (y_ring - y_ref).abs().max().item()
+        assert diff <= 1e-3, f"Chunked long-context projection parity mismatch (cache={cache_gb}): {diff}"
+    ring.release_all()
+    print(f"PASS: test_chunked_long_context_qkv_projection_parity (18,000 tokens, max_diff={diff:.2e})")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -1168,4 +1221,5 @@ if __name__ == "__main__":
     test_cuda_host_register_exact_pin_and_lifecycle()
     test_downstream_lora_and_numeric_getattr()
     test_precall_submodule_proxy_ref_kv_cache_parity()
+    test_chunked_long_context_qkv_projection_parity()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

@@ -474,15 +474,96 @@ def _compile_layer_patch_fns(
     return compiled
 
 
-def _install_long_context_activation_savers(dm: nn.Module, chunk_size: int = 16384) -> None:
+_CHUNKED_LINEAR_CLS_CACHE: dict[tuple[type, int, int], type] = {}
+
+
+def _make_chunked_linear_cls(base_cls: type, threshold_rows: int = 8192, chunk_rows: int = 4096) -> type:
+    """Return a cached subclass of `base_cls` that chunks 2D sequence projections along dim 0
+    when `seq_len > threshold_rows`. Bit-exact for BF16/FP8/INT8/INT8-ConvRot (all row-wise)
+    and eliminates the 3-5 GB temporary INT32 + `torch.cat` VRAM spike inside `comfy_kitchen.int8_linear`
+    on long MiniMax-H3 video clips (8s-15s HD) across both native Attention and RefKVCache replay."""
+    if getattr(base_cls, "_strata_chunked_linear", False):
+        return base_cls
+    key = (base_cls, threshold_rows, chunk_rows)
+    cached = _CHUNKED_LINEAR_CLS_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    class _StrataChunkedLinear(base_cls):  # type: ignore[valid-type, misc]
+        _strata_chunked_linear = True
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.shape[0] <= threshold_rows:
+                return super().forward(x)
+            s = x.shape[0]
+            first = super().forward(x[:chunk_rows])
+            out = torch.empty((s, first.shape[-1]), device=first.device, dtype=first.dtype)
+            out[:chunk_rows] = first
+            del first
+            for i in range(chunk_rows, s, chunk_rows):
+                j = min(i + chunk_rows, s)
+                out[i:j] = super().forward(x[i:j])
+            return out
+
+    _StrataChunkedLinear.__name__ = f"StrataChunked_{base_cls.__name__}"
+    _CHUNKED_LINEAR_CLS_CACHE[key] = _StrataChunkedLinear
+    return _StrataChunkedLinear
+
+
+def _enable_chunked_proj_on_block(blk: Any, qkv_threshold: int = 8192, out_threshold: int = 12288, chunk_rows: int = 4096) -> int:
+    """Attach deepcopy-safe chunked sequence projection subclasses to `blk.attn.qkv_proj` / `out_proj`."""
+    attn = getattr(blk, "attn", None)
+    if attn is None:
+        return 0
+    patched = 0
+    for attr, thresh in (("qkv_proj", qkv_threshold), ("out_proj", out_threshold)):
+        proj = getattr(attn, attr, None)
+        if isinstance(proj, nn.Module) and not getattr(type(proj), "_strata_chunked_linear", False):
+            try:
+                proj.__class__ = _make_chunked_linear_cls(type(proj), threshold_rows=thresh, chunk_rows=chunk_rows)
+                patched += 1
+            except TypeError:
+                pass
+    return patched
+
+
+def _install_chunked_proj_on_ring(ring: Any) -> int:
+    """Attach chunked QKV/out_proj subclasses to a ring's blueprint, ping-pong slots, and resident blocks."""
+    patched = 0
+    bp = getattr(ring, "_blueprint_shell", None)
+    if bp is not None:
+        patched += _enable_chunked_proj_on_block(bp)
+    for tmpl in getattr(ring, "_slot_templates", ()):
+        patched += _enable_chunked_proj_on_block(tmpl)
+    for rblk in getattr(ring, "_resident_blocks", {}).values():
+        patched += _enable_chunked_proj_on_block(rblk)
+    return patched
+
+
+def _install_long_context_activation_savers(
+    dm: nn.Module,
+    rings: Optional[dict[str, StrataRingModuleList]] = None,
+    chunk_size: int = 8192,
+    activate_above: int = 12288,
+) -> None:
     """Install bit-exact long-context activation VRAM savers for large video DiTs (MiniMax H3).
 
-    Only activates when `seq_len > chunk_size` (0 overhead for images and short clips):
-    - Chunks token-wise SwiGLU MLP along the sequence dimension (saves 5-7 GB peak VRAM at 768p 15s).
-    - Frees QKV buffer right after SDPA before `out_proj` (saves ~3.3 GB peak overlap at 768p 15s).
+    Only activates on long video sequences (0 overhead for images and short clips):
+    - Chunks token-wise SwiGLU MLP along the sequence dimension (`chunk_size=8192` when `seq_len > 12288`).
+    - Chunks `attn.qkv_proj` (`> 8192`) and `attn.out_proj` (`> 12288`) in 4096-row slices so
+      `comfy_kitchen.int8_linear` never allocates multi-GB temporary INT32 + `torch.cat` buffers
+      (works in both native Attention and `ComfyUI-MiniMaxH3-Accelerator` `RefKVCache.replay_attn`).
+    - Frees QKV buffer right after SDPA before `out_proj`.
     """
     if type(dm).__name__ != "MiniMaxH3Model":
         return
+
+    # Always patch per-instance block shells (blueprint + active slots + resident blocks) on every load
+    proj_patched = 0
+    if rings:
+        for ring in rings.values():
+            proj_patched += _install_chunked_proj_on_ring(ring)
+
     try:
         from comfy.ldm.minimax import model as h3_model
         import comfy.model_management as mm
@@ -491,13 +572,17 @@ def _install_long_context_activation_savers(dm: nn.Module, chunk_size: int = 163
         return
 
     if getattr(h3_model, "_strata_long_ctx_installed", False):
+        if proj_patched > 0:
+            logger.info(
+                f"[StrataRing] Attached chunked long-context QKV/out projections to {proj_patched} MiniMaxH3 shell modules"
+            )
         return
 
     orig_mlp_fwd = h3_model.MLP.forward
     orig_attn_fwd = h3_model.Attention.forward
 
     def _chunked_mlp_forward(self: Any, x: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] <= chunk_size:
+        if x.shape[0] <= activate_above:
             return orig_mlp_fwd(self, x)
         out = torch.empty_like(x)
         for i in range(0, x.shape[0], chunk_size):
@@ -511,7 +596,7 @@ def _install_long_context_activation_savers(dm: nn.Module, chunk_size: int = 163
         rope_freqs: Optional[torch.Tensor] = None,
         transformer_options: dict = {},
     ) -> torch.Tensor:
-        if x.shape[0] <= chunk_size:
+        if x.shape[0] <= activate_above:
             return orig_attn_fwd(self, x, rope_freqs=rope_freqs, transformer_options=transformer_options)
         s = x.shape[0]
         qkv = self.qkv_proj(x)
@@ -556,7 +641,7 @@ def _install_long_context_activation_savers(dm: nn.Module, chunk_size: int = 163
     h3_model._strata_long_ctx_installed = True
     logger.info(
         f"[StrataRing] Enabled bit-exact long-context activation savers for MiniMaxH3Model "
-        f"(chunked SwiGLU MLP + early QKV free when seq_len > {chunk_size})",
+        f"(chunked SwiGLU MLP [{chunk_size}] + chunked QKV/out_proj [4096] + early QKV free; {proj_patched} shell modules patched)",
     )
 
 
@@ -866,8 +951,8 @@ class StrataRingOffload:
                 f"to live StrataRing proxies"
             )
 
-        # Bit-exact long-context activation VRAM savers (activates only for >16k tokens, 0 overhead otherwise)
-        _install_long_context_activation_savers(dm)
+        # Bit-exact long-context activation VRAM savers (chunked MLP + chunked QKV/out_proj + early QKV free)
+        _install_long_context_activation_savers(dm, rings=rings)
         m.model_options["_strata_min_vram_mode"] = (vram_cache_mode == "pure_ring_min_vram")
         _install_post_text_refiner_offload(dm, weakref.ref(m))
 

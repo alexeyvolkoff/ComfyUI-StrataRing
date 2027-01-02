@@ -28,6 +28,7 @@ from __future__ import annotations
 import dataclasses
 import gc
 import logging
+import sys
 import time
 import weakref
 from dataclasses import dataclass
@@ -47,6 +48,57 @@ try:
         _LIBC_MALLOC_TRIM = _libc.malloc_trim
 except Exception:
     pass
+
+
+# Windows keeps the pages of a memory-mapped checkpoint in the process working set after they are
+# read, so packing would hold every block twice (file pages + pinned slab) until something trims it.
+_WIN_KERNEL32: Any = None
+if sys.platform == "win32":
+    try:
+        import ctypes as _ctypes
+
+        class _MemoryBasicInformation(_ctypes.Structure):
+            _fields_ = [
+                ("BaseAddress", _ctypes.c_void_p),
+                ("AllocationBase", _ctypes.c_void_p),
+                ("AllocationProtect", _ctypes.c_ulong),
+                ("PartitionId", _ctypes.c_ushort),
+                ("RegionSize", _ctypes.c_size_t),
+                ("State", _ctypes.c_ulong),
+                ("Protect", _ctypes.c_ulong),
+                ("Type", _ctypes.c_ulong),
+            ]
+
+        _WIN_KERNEL32 = _ctypes.WinDLL("kernel32")
+        _WIN_KERNEL32.VirtualQuery.argtypes = [_ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_size_t]
+        _WIN_KERNEL32.VirtualQuery.restype = _ctypes.c_size_t
+        _WIN_KERNEL32.VirtualUnlock.argtypes = [_ctypes.c_void_p, _ctypes.c_size_t]
+    except Exception:
+        _WIN_KERNEL32 = None
+_WIN_MEM_MAPPED = 0x40000
+
+
+def _release_mapped_source_pages(src: torch.Tensor) -> None:
+    """Drop a file-mapped CPU tensor's pages from the Windows working set once they are copied.
+
+    `VirtualUnlock` on pages that are not locked removes them from the working set. The tensor
+    stays valid: a later read brings the pages back from the file. Private memory is left alone,
+    because trimming it could push it to the page file.
+    """
+    if _WIN_KERNEL32 is None or src.device.type != "cpu":
+        return
+    try:
+        nbytes = src.numel() * src.element_size()
+        if nbytes < _HOST_PAGE or not src.is_contiguous():
+            return
+        ptr = src.data_ptr()
+        info = _MemoryBasicInformation()
+        if not _WIN_KERNEL32.VirtualQuery(ptr, _ctypes.byref(info), _ctypes.sizeof(info)):
+            return
+        if info.Type == _WIN_MEM_MAPPED:
+            _WIN_KERNEL32.VirtualUnlock(ptr, nbytes)
+    except Exception:
+        pass
 
 
 def release_pinned_host_cache(run_gc: bool = True) -> None:
@@ -213,8 +265,10 @@ def _materialize_entry_view(slab: torch.Tensor, e: _SlabEntry) -> torch.Tensor:
 def _pack_entry_into_slab(slab: torch.Tensor, raw: torch.Tensor, e: _SlabEntry) -> None:
     if e.quant is None:
         slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(raw.detach().cpu())
+        _release_mapped_source_pages(raw)
         return
     slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(raw._qdata.detach().cpu())
+    _release_mapped_source_pages(raw._qdata)
     for tf in e.quant.tensor_fields:
         src_t = getattr(raw._params, tf.field_name)
         slab[tf.offset : tf.offset + tf.nbytes].view(tf.dtype).view(tf.shape).copy_(src_t.detach().cpu())
@@ -657,8 +711,19 @@ class StrataRingModuleList(nn.Module):
             "weight_lowvram_function",
             "bias_lowvram_function",
         )
+        # Weights a previous stock run left resident in VRAM. Their storage may already be freed, and
+        # deepcopy would crash on it. `None` is ComfyUI's own "not resident" value for these.
+        _AIMDO_RESIDENT_ATTRS = ("_v_weight", "_v_bias", "_v_signature")
         for tmpl in self._slot_templates:
             for sub in tmpl.modules():
+                for a in _AIMDO_RESIDENT_ATTRS:
+                    if a in sub.__dict__:
+                        setattr(sub, a, None)
+                group = sub.__dict__.get("_combined_linear")
+                if group is not None:
+                    for a in ("_v", "_v_weight"):
+                        if hasattr(group, a):
+                            setattr(group, a, None)
                 for a in _AIMDO_TRANSIENT_ATTRS:
                     if hasattr(sub, a):
                         try:

@@ -113,6 +113,31 @@ def _install_soft_empty_cache_host_flush(mm: Any) -> None:
     mm.soft_empty_cache = _wrapped_soft_empty_cache
 
 
+def _unload_before_packing(mm: Any, patcher: Any, dm: nn.Module) -> None:
+    """Return a model that already ran without StrataRing to its clean, unpatched CPU state.
+
+    ComfyUI keeps a loaded model between prompts. Packing it as is would copy weights that still
+    have the earlier run's LoRAs merged in, and keep DynamicVRAM handles to freed GPU memory.
+    """
+    if _DM_RING_CACHE.get(dm):
+        return
+    loaded = [
+        lm for lm in list(getattr(mm, "current_loaded_models", []))
+        if getattr(lm.model, "model", None) is patcher.model
+    ]
+    if not loaded:
+        return
+    unload = getattr(mm, "unload_model_and_clones", None)
+    if unload is not None:
+        unload(patcher, unload_additional_models=False)
+    else:
+        for lm in loaded:
+            lm.model_unload()
+            if lm in mm.current_loaded_models:
+                mm.current_loaded_models.remove(lm)
+    logger.info("[StrataRing] Unloaded %s from an earlier run before packing it", type(dm).__name__)
+
+
 def _discover_or_attach_rings(
     dm: nn.Module,
     device: torch.device,
@@ -131,6 +156,7 @@ def _discover_or_attach_rings(
 
     rings: dict[str, StrataRingModuleList] = {}
     orig_id_to_proxy: dict[int, Any] = {}
+    incomplete: set[str] = dm.__dict__.setdefault("_strata_incomplete_attrs", set())
     for attr in _CANDIDATE_BLOCK_ATTRS:
         obj = getattr(dm, attr, None)
         if isinstance(obj, StrataRingModuleList):
@@ -141,7 +167,12 @@ def _discover_or_attach_rings(
             if spec is None:
                 continue
             orig_ids = [id(b) for b in obj]
-            ring = StrataRingModuleList(obj, device=device, enable_timing=True, pin_mode=pin_mode)
+            try:
+                ring = StrataRingModuleList(obj, device=device, enable_timing=True, pin_mode=pin_mode)
+            except BaseException:
+                incomplete.add(attr)  # blocks are packed destructively, so `dm` may now be incomplete
+                raise
+            incomplete.discard(attr)
             setattr(dm, attr, ring)
             rings[attr] = ring
             for oid, proxy in zip(orig_ids, ring._proxies):
@@ -156,6 +187,11 @@ def _discover_or_attach_rings(
                 f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM, packed in {ring.pack_s:.2f}s)",
             )
 
+    if incomplete:
+        raise RuntimeError(
+            f"[StrataRing] An earlier error left {type(dm).__name__} incomplete in memory. "
+            "Click 'Free model and node cache' in ComfyUI (or restart it), then run again."
+        )
     if not rings:
         raise RuntimeError(
             f"[StrataRing] No compatible homogeneous DiT ModuleList found on {type(dm).__name__}."
@@ -935,6 +971,7 @@ class StrataRingOffload:
         dm = m.model.diffusion_model
         load_device = m.load_device if getattr(m.load_device, "type", "") == "cuda" else mm.get_torch_device()
 
+        _unload_before_packing(mm, m, dm)
         rings, orig_id_to_proxy = _discover_or_attach_rings(dm, device=load_device, pin_mode=pin_mode)
         ring_attrs = tuple(rings.keys())
 

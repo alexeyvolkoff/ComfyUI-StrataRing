@@ -1,7 +1,7 @@
 """Zero-stall 2-slot contiguous pinned ring-buffer streamer for PyTorch DiT models.
 
-Pure PyTorch + CUDA module with zero framework lock-in (ComfyUI integration lives
-in `nodes.py`). Designed to stream full-precision (BF16/FP16) DiT weights whose
+Pure PyTorch module (CUDA, or ROCm/HIP) with zero framework lock-in (ComfyUI
+integration lives in `nodes.py`). Designed to stream full-precision (BF16/FP16) DiT weights whose
 footprint exceeds GPU VRAM (e.g. 12–30 GB models on 8–12 GB GPUs) with near-100%
 PCIe DMA hiding and bit-exact parity.
 
@@ -131,12 +131,20 @@ def release_pinned_host_cache(run_gc: bool = True) -> None:
 #   "torch": legacy `torch.empty(..., pin_memory=True)` via PyTorch's CachingHostAllocator.
 _HOST_PAGE = 4096
 
+# ROCm builds of PyTorch expose HIP through the `torch.cuda` namespace, including
+# `torch.cuda.cudart().cudaHostRegister`, which is bound to `hipHostRegister`. The streaming code
+# is therefore shared by both backends; these names only keep logs and telemetry accurate.
+_IS_HIP: bool = getattr(torch.version, "hip", None) is not None
+GPU_BACKEND: str = "ROCm/HIP" if _IS_HIP else "CUDA"
+HOST_REGISTER_NAME: str = "hipHostRegister" if _IS_HIP else "cudaHostRegister"
+
 
 def _drain_cuda_last_error() -> None:
     """Clear CUDA's per-thread last-error after a failed runtime call.
 
     A failed `cudaHostRegister` leaves the error in CUDA's per-thread error state, which
     the next PyTorch kernel-launch check would otherwise surface as an unrelated failure.
+    ROCm's `cudart` binding has no `cudaGetLastError`, so HIP always takes the kernel-launch path.
     """
     try:
         cudart = torch.cuda.cudart()
@@ -150,6 +158,70 @@ def _drain_cuda_last_error() -> None:
         torch.cuda.synchronize()
     except Exception:
         pass
+
+
+# HIP maps streams round-robin onto a few hardware queues (`GPU_MAX_HW_QUEUES`, default 4). A DMA
+# stream that lands on the compute stream's queue is serialized with it, so transfers stop hiding
+# behind compute (about 1 in 4 streams). Probe once per device, then keep the stream that passed.
+_HIP_STREAM_CANDIDATES = 8
+_HIP_DMA_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _stream_runs_beside_compute(stream: torch.cuda.Stream, device: torch.device) -> bool:
+    """True if work on `stream` can finish while earlier compute-stream work is still running."""
+    compute = torch.cuda.current_stream(device)
+    a = torch.full((4096, 4096), 1e-3, dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(a)
+    small = torch.empty(1024, device=device)
+    torch.cuda.synchronize(device)
+    for _ in range(8):
+        torch.mm(a, a, out=out)
+    busy = torch.cuda.Event()
+    busy.record(compute)
+    busy.query()  # HIP submits lazily; a query flushes the queue
+    with torch.cuda.stream(stream):
+        small.fill_(1.0)
+        done = torch.cuda.Event()
+        done.record(stream)
+    deadline = time.perf_counter() + 2.0
+    independent = False
+    while time.perf_counter() < deadline:
+        # Read `done` first: if compute is still busy afterwards, `done` really did overtake it.
+        finished = done.query()
+        if busy.query():
+            break
+        if finished:
+            independent = True
+            break
+    torch.cuda.synchronize(device)
+    return independent
+
+
+def _get_dma_stream(device: torch.device) -> torch.cuda.Stream:
+    """Return a stream for H2D prefetch; on HIP, one verified not to share the compute queue."""
+    if not _IS_HIP:
+        return torch.cuda.Stream(device=device)
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _HIP_DMA_STREAMS.get(index)
+    if cached is not None:
+        return cached
+    stream = torch.cuda.Stream(device=device)
+    try:
+        for attempt in range(_HIP_STREAM_CANDIDATES):
+            if _stream_runs_beside_compute(stream, device):
+                logger.debug("[StrataRing] HIP DMA stream verified independent (attempt %d)", attempt + 1)
+                break
+            stream = torch.cuda.Stream(device=device)
+        else:
+            logger.warning(
+                "[StrataRing] No HIP stream ran alongside compute; transfers may add to step time. "
+                "If GPU_MAX_HW_QUEUES is set to 1, raise it."
+            )
+    except RuntimeError as exc:  # e.g. not enough VRAM for the probe: output is unaffected
+        logger.debug("[StrataRing] HIP stream probe skipped: %s", exc)
+        return stream
+    _HIP_DMA_STREAMS[index] = stream
+    return stream
 
 
 def _alloc_registered_host_slab(nbytes: int) -> Optional[tuple[torch.Tensor, torch.Tensor, int]]:
@@ -632,9 +704,9 @@ class StrataRingModuleList(nn.Module):
                 else:
                     use_register = False
                     logger.warning(
-                        "[StrataRing] cudaHostRegister failed at block %d/%d; falling back to "
+                        "[StrataRing] %s failed at block %d/%d; falling back to "
                         "torch pin_memory (rounded up to a power of two) for the remaining blocks",
-                        i, self._n_layers,
+                        HOST_REGISTER_NAME, i, self._n_layers,
                     )
             if pin_host and slab is None:
                 try:
@@ -687,11 +759,11 @@ class StrataRingModuleList(nn.Module):
         if not self.is_pinned_dma:
             self.pin_method: str = "pageable" if n_reg == 0 else f"mixed: {n_reg} registered, rest pageable"
         elif n_reg == self._n_layers:
-            self.pin_method = "cudaHostRegister"
+            self.pin_method = HOST_REGISTER_NAME
         elif n_reg == 0:
             self.pin_method = "pin_memory"
         else:
-            self.pin_method = f"mixed: {n_reg} cudaHostRegister / {self._n_layers - n_reg} pin_memory"
+            self.pin_method = f"mixed: {n_reg} {HOST_REGISTER_NAME} / {self._n_layers - n_reg} pin_memory"
         if _libc_trim is not None:
             _libc_trim(0)
 
@@ -926,7 +998,7 @@ class StrataRingModuleList(nn.Module):
             self._resident_slabs[idx] = r_slab
             self._resident_blocks[idx] = self._clone_shell_for_slab(r_slab)
 
-        self._dma_stream = torch.cuda.Stream(device=self._device)
+        self._dma_stream = _get_dma_stream(self._device)
         self._dma_done = [torch.cuda.Event() for _ in range(max(n_slots, 1))]
         self._comp_done = [torch.cuda.Event() for _ in range(max(n_slots, 1))]
         self._slot_loaded_idx = [-1] * max(n_slots, 1)

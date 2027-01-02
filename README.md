@@ -87,7 +87,15 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/alexeyvolkoff/ComfyUI-StrataRing.git
 ```
 
-No extra Python dependencies required — pure PyTorch + CUDA.
+No extra Python dependencies required — pure PyTorch (CUDA, or ROCm/HIP on AMD).
+
+### AMD GPUs (ROCm/HIP)
+
+Use a ROCm build of PyTorch; no build flags or settings are needed. ROCm exposes HIP through `torch.cuda`, so host pinning goes through `hipHostRegister` and the ring code is shared with CUDA.
+
+- **DMA stream selection:** HIP maps streams onto a few hardware queues (`GPU_MAX_HW_QUEUES`, default 4). A DMA stream that shares the compute queue cannot overlap with it, so the ring probes once per device and keeps a stream that can. Do not set `GPU_MAX_HW_QUEUES=1`.
+- **Log telemetry:** the `DMA=` and `hidden=` figures come from HIP event timestamps, which can be far too low on Windows. Compare total sampling time instead.
+- **Tested on:** RX 7900 XT 20 GB, Windows 11, PyTorch 2.15 + ROCm 10.2, with full Krea 2 Turbo FP8 renders (1296x1616, LoRA, DynamicVRAM on), plus Z-Image BF16 and Krea 2 INT8 with a reduced number of blocks. Linux and other AMD cards are untested.
 
 ---
 

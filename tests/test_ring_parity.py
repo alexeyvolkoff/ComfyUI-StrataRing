@@ -884,6 +884,29 @@ def test_pinned_host_ram_released_on_model_eviction() -> None:
     )
 
 
+def test_failed_host_register_does_not_poison_next_op() -> None:
+    """A real rejected registration must return None and leave the GPU usable (HIP has no cudaGetLastError)."""
+    if not torch.cuda.is_available():
+        return
+    from unittest.mock import patch
+
+    real = torch.cuda.cudart()
+
+    class _RejectingCudart:
+        """Forwards to the real runtime with a null pointer, so the driver itself raises the error."""
+
+        def cudaHostRegister(self, ptr: int, nbytes: int, flags: int):
+            return real.cudaHostRegister(0, nbytes, flags)
+
+        def __getattr__(self, name: str):
+            return getattr(real, name)
+
+    with patch.object(torch.cuda, "cudart", return_value=_RejectingCudart()):
+        assert ring_mod._alloc_registered_host_slab(1 << 20) is None
+    assert torch.ones(4, device="cuda").sum().item() == 4.0
+    print(f"PASS: test_failed_host_register_does_not_poison_next_op ({ring_mod.GPU_BACKEND})")
+
+
 def test_cuda_host_register_exact_pin_and_lifecycle() -> None:
     """Verify exact-size cudaHostRegister pinning, PyTorch 2.13 is_pinned() compat, fallback, and unregister lifecycle."""
     import gc
@@ -916,7 +939,7 @@ def test_cuda_host_register_exact_pin_and_lifecycle() -> None:
                 assert all(ptr % 4096 == 0 for ptr, _, _ in registered), "Slabs must be 4 KB aligned"
                 assert all(sz == ring.slab_bytes for _, sz, _ in registered), "Slabs must register exact slab_bytes"
                 assert ring.is_pinned_dma is True, "Registered slabs must report is_pinned_dma=True even on PyTorch 2.13"
-                assert ring.pin_method == "cudaHostRegister", f"Unexpected pin_method: {ring.pin_method}"
+                assert ring.pin_method == ring_mod.HOST_REGISTER_NAME, f"Unexpected pin_method: {ring.pin_method}"
                 ring.release_all()
                 assert len(unregistered) == 4, f"Expected 4 unregisters on release_all, got {len(unregistered)}"
                 ring.release_all()
@@ -975,7 +998,7 @@ def test_cuda_host_register_exact_pin_and_lifecycle() -> None:
         ring_live = StrataRingModuleList(copy.deepcopy(ref_blocks), device=device, enable_timing=True, pin_mode="register")
         assert ring_live.is_pinned_dma is True
         assert ring_live.is_page_aligned is True
-        assert ring_live.pin_method == "cudaHostRegister"
+        assert ring_live.pin_method == ring_mod.HOST_REGISTER_NAME
         ring_live.ensure_gpu_ready(device=device, cache_vram_gb=0.0, enable_timing=True)
         with torch.inference_mode():
             y = x
@@ -1305,6 +1328,7 @@ if __name__ == "__main__":
     test_mid_step_interrupt_and_recovery()
     test_comfy_kitchen_int8_convrot_live_scale_parity()
     test_pinned_host_ram_released_on_model_eviction()
+    test_failed_host_register_does_not_poison_next_op()
     test_cuda_host_register_exact_pin_and_lifecycle()
     test_mapped_source_pages_released_after_pack()
     test_stale_resident_weights_do_not_break_packing()
